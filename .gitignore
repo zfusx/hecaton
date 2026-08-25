@@ -1,0 +1,124 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+out/
+target/
+bin/
+obj/
+/codex-gateway
+/var/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.p12
+*.keystore
+*.jks
+
+# IDE and editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Language-specific caches
+__pycache__/
+*.pyc
+*.pyo
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+venv/
+.venv/
+
+# Go
+vendor/
+*.test
+
+# Rust
+target/
+
+# Java/Kotlin/Android
+*.class
+*.jar
+*.war
+*.aar
+.gradle/
+local.properties
+
+# .NET
+packages/
+
+# JavaScript/TypeScript
+.next/
+.nuxt/
+.output/
+.cache/
+.parcel-cache/
+coverage/
+*.tsbuildinfo
+
+# Docker
+docker-compose.override.yml
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Desktop.ini
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Test output
+coverage/
+.nyc_output/
+test-results/
+
+# Generated reliability evidence and local release artifacts
+/artifacts/
+/service.test
+
+# Private operating records and host-specific deployment material
+/.cursor/
+/.rulesrc.yaml
+/AGENTS.md
+/AI_DIRECTIVES.md
+/CURRENT_TASKS.md
+/DECISIONS.md
+/DEPLOYMENT.md
+/GOALS.md
+/HANDOFF.md
+/PROJECT_CONTEXT.md
+/RESEARCH.md
+/SECRETS_POLICY.md
+/TOOLING_GUIDE.md
+/WORKLOG.md
+/deploy/real/
+/docs/EVAL_DEPLOYMENT.md
+/docs/REAL_API_DEPLOYMENT.md
+/docs/RELIABILITY_VALIDATION.md
+/docs/templates/

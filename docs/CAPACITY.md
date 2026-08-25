@@ -1,0 +1,101 @@
+# Capacity Planning
+
+There is no honest single concurrency number for an agent system. The usable
+value is the minimum of host capacity, configured worker slots, OpenAI request
+quota, OpenAI token quota, sandbox capacity, and budget.
+
+## Core formulas
+
+```text
+required active jobs = jobs/minute * average job seconds / 60
+worker jobs/minute   = worker slots * 60 / average job seconds
+RPM jobs/minute      = API RPM / average model calls per job
+TPM jobs/minute      = API TPM / average tokens per job
+effective throughput = minimum of the known limits above
+```
+
+`GET /v1/capacity` calculates these values from runtime configuration. A zero
+RPM or TPM is reported as unknown, never treated as infinite.
+
+## Current host starting envelope
+
+Inspected host: 10 logical CPU cores, 16 GiB memory, arm64.
+
+| Workload | Initial slots | Expected constraint |
+| --- | ---: | --- |
+| large builds/tests, 2+ GiB per job | 2-4 | memory and compiler CPU |
+| normal repository work | 4-8 | memory, disk, API tokens |
+| read-only/light remote work | 8-12 | API tokens and subprocess overhead |
+
+These are boot values, not benchmarks. Start at 4. Observe resident memory,
+load, disk latency, job p95, API throttling, and failure rate. Increase one step
+at a time. The queue can hold more work than the host can run; that does not
+increase throughput.
+
+The fake-runner control-plane benchmark found approximately 49-66 completed
+jobs/second and no scaling benefit beyond four workers because the single-node
+FileStore path serialized the short synthetic jobs. This is not a real Codex
+capacity measurement. See `docs/BENCHMARK.md`.
+
+## Measured real-Luna burst envelope
+
+The owner-authorized T-026 run completed 50 simultaneous identical no-tool jobs
+through four configured gateway workers and queue capacity 64. All 50 succeeded
+and the queue drained in 21.936 seconds, but queue-wait p95 was 18.700 seconds
+and public submit p95 was 573.842 ms. This is a burst measurement, not a
+sustainable arrival-rate SLO.
+
+The warm-up plus burst consumed 480,261 input-plus-output tokens. Only one of
+50 burst calls reported cached input; 49 wrote the cacheable prefix. Capacity
+planning must therefore use uncached or cache-write token consumption for this
+`codex exec` pattern unless a later controlled test proves stable cache routing.
+Prompt caching is not response caching and did not reduce the 50 independent
+model calls.
+
+The deployed real service remains at one active worker plus eight queued jobs.
+Do not set a sustained limit from the 21.936-second drain: Certificate B still
+requires representative coding work, current project quota evidence, at least
+30 jobs per step, a declared arrival rate and latency SLO, and a 30-minute final
+hold with budget headroom.
+
+## Example
+
+Assume 180-second jobs, six model calls/job, 40,000 tokens/job, 12 worker slots,
+600 RPM, and 4,000,000 TPM:
+
+```text
+workers = 12 * 60 / 180     = 4 jobs/minute
+RPM     = 600 / 6           = 100 jobs/minute
+TPM     = 4,000,000 / 40,000 = 100 jobs/minute
+result  = 4 jobs/minute, worker-bound
+```
+
+For 60 jobs/minute with the same 180-second mean, 180 active jobs are required.
+That is a fleet problem: roughly 45 four-slot nodes before headroom, plus enough
+OpenAI quota for about 360 RPM and 2.4M TPM under these assumptions.
+
+## API versus subscription
+
+Use API authentication for production concurrency. It gives explicit projects,
+budgets, observable limit headers, and quota-increase paths. Use a subscription
+session only for a dedicated owner or controlled internal workload. Begin with
+2-4 subscription workers and treat any higher number as an experiment, because
+subscription usage limits are not a service capacity contract.
+
+Do not rotate among accounts or keys to bypass limits. Scale through approved
+project quota, lower tokens/job, shorter jobs, caching/deduplication, and more
+sandbox workers only when the upstream quota supports them.
+
+## Benchmark gate before production
+
+Collect at least:
+
+- job duration p50/p95/p99;
+- model calls and tokens per job;
+- peak RSS, CPU seconds, disk bytes, and child-process count per job;
+- queue wait p95 and cancellation latency;
+- retry/429 rate and effective RPM/TPM;
+- success rate by repository/tool profile.
+
+Then set `WORKER_CONCURRENCY`, quota inputs, admission limits, and an explicit
+budget. No production concurrency promise should be made before this test.

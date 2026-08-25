@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+output_path=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-last-message)
+      if [ "$#" -lt 2 ]; then
+        exit 64
+      fi
+      output_path="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$output_path" ]; then
+  exit 64
+fi
+
+prompt=$(cat)
+printf '{"type":"thread.started","source":"fake-eval"}\n'
+printf '{"type":"item.completed","source":"fake-eval"}\n'
+printf 'fake completed: %s' "$prompt" > "$output_path"
