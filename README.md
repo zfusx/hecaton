@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/hecaton-logo.jpeg" alt="Hecaton, a hundred-handed execution platform" width="960">
+</p>
+
 # Hecaton
 
 > A hundred hands for concurrent Codex execution.
