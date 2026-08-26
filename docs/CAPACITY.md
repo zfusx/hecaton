@@ -58,7 +58,7 @@ requires representative coding work, current project quota evidence, at least
 30 jobs per step, a declared arrival rate and latency SLO, and a 30-minute final
 hold with budget headroom.
 
-## Target 200-user direct Responses envelope
+## Verified local 200-user direct Responses envelope
 
 The T-034 fast-lane design separates lightweight answer-only API streams from
 Codex coding jobs. In exact opt-in hybrid mode, eligible `/v1/responses`
@@ -86,7 +86,45 @@ the upstream request immediately or returns `429 fast_lane_full`. It cannot
 remove network or model latency and cannot override the OpenAI project's RPM,
 TPM, concurrent-request, budget, or availability limits. A fake-upstream pass
 therefore proves the local control plane only; a paid account-quota certificate
-requires separate authorization and budget.
+requires separate authorization and budget. T-040 below records that separate,
+bounded evaluation.
+
+## Verified real-API 100-user direct Responses peak
+
+The separately authorized T-040 native-host run tested the same direct lane
+against the real OpenAI Responses API with `gpt-5.6-luna`. A one-call canary
+passed first. One synchronized, no-retry burst then launched 100 unique
+short-answer requests—50 JSON and 50 typed SSE—through a 100-slot gateway on a
+four-CPU/8-GiB systemd envelope.
+
+| Measurement | Result |
+| --- | ---: |
+| HTTP and lane reconciliation | 100/100 HTTP 200, 100/100 direct |
+| Correctness | 100/100 exact answers; 50/50 terminal SSE streams |
+| Errors and retries | zero 429/5xx; zero retry |
+| Burst wall time | 2.961 s |
+| TTFB p50/p95/p99/max | 1.949/2.446/2.722/2.958 s |
+| Total latency p50/p95/p99/max | 2.142/2.546/2.822/2.959 s |
+| Burst CPU | 0.215 CPU-seconds; 5.95% of one core average |
+| Process RSS high-water | 22.19 MiB |
+| Cgroup memory peak | 14.71 MiB |
+| Connection/descriptor peak | 100 established inbound; 107 file descriptors |
+| Token usage | 2,400 input + 1,111 output = 3,511 total |
+| Cached input | zero tokens |
+
+The correct public peak statement is therefore: **200 simultaneous clients are
+verified against the local fake-upstream certificate, and 100 simultaneous
+clients are verified against the real OpenAI API.** The real run demonstrates
+that the gateway's local CPU and memory cost is small; most elapsed time is
+network/model processing. It does not prove a sustained arrival-rate SLO,
+large-output streams, a different OpenAI project's limits, or 200 simultaneous
+real generations.
+
+An 8-vCPU/16-GiB host should not be assigned a marketing maximum by linear
+extrapolation. The implementation accepts a configured direct limit up to
+1,024, but that is a guardrail, not a benchmark. Keep any public deployment at
+the highest real, representative concurrency that has passed its own sustained
+quota, latency, cancellation, memory, descriptor, and failure-rate gate.
 
 ## Example
 

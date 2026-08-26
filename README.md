@@ -100,14 +100,26 @@ not yet certified for production HA or as a multi-tenant security boundary.
 | Fake-runner control plane | About 80–83 durable jobs/s across the post-fix benchmark matrix |
 | Event-heavy fake workload | Up to 745.8 persisted events/s at 16 workers |
 | Concurrent HTTP admission | 171.784 ms submit p95 at 256 simultaneous fake clients |
-| Real Luna burst | 50/50 exact successes through four workers; queue depth peaked at 46 |
-| Real Luna burst latency | 21.936 s drain; 18.700 s queue-wait p95 |
-| Restart replay after real burst | 51/51 jobs, including warm-up, replayed successfully |
+| Verified local Responses peak | 200/200 simultaneous clients on 4 vCPU/8 GiB; 25.9 MiB RSS high-water |
+| Verified real OpenAI Responses peak | 100/100 exact Luna responses: 50 JSON, 50 SSE, no 429/5xx |
+| Real Responses latency | 2.961 s burst wall time; 2.142/2.546/2.822 s total p50/p95/p99 |
+| Real Responses host cost | 0.215 CPU-seconds; 5.95% of one core average; 22.19 MiB RSS high-water |
+| Durable `codex exec` Luna burst | 50/50 exact successes through four workers; queue depth peaked at 46 |
+| Durable burst latency and replay | 21.936 s drain; 18.700 s queue-wait p95; 51/51 jobs replayed |
 
-The real burst was a short, deterministic, no-tool workload—not a sustained
-coding benchmark. It consumed 480,261 input-plus-output tokens, and only one of
-50 identical burst jobs reported a prompt-cache read. Treat upstream prompt
-caching as an optimization, not as response caching or request coalescing.
+The verified performance peak is **200 simultaneous local Responses clients**
+with a fake upstream and **100 simultaneous clients against the real OpenAI
+Responses API**. The real direct burst completed all 100 unique, short-answer
+requests in 2.961 seconds, consumed 3,511 total tokens, and reported zero cached
+input tokens. It proves the measured Hecaton host cost and this project's
+short-burst behavior—not sustained throughput, large-output performance, or a
+universal OpenAI concurrency guarantee.
+
+The older durable `codex exec` burst was also a short, deterministic, no-tool
+workload—not a sustained coding benchmark. It consumed 480,261 input-plus-output
+tokens, and only one of 50 identical burst jobs reported a prompt-cache read.
+Treat upstream prompt caching as an optimization, not as response caching or
+request coalescing.
 
 See [`docs/BENCHMARK.md`](docs/BENCHMARK.md) and
 [`docs/CAPACITY.md`](docs/CAPACITY.md) for the workload definitions, numbers,
@@ -206,7 +218,9 @@ Hybrid startup requires an owner-only secret projection named by
 fall back across lanes. The portable 200-client fake-upstream harness passes;
 the Docker-constrained certificate also passes with 200/200 clients on exactly
 4 vCPU and 8 GiB, 25.9 MiB process RSS high-water, and zero OOM events. This
-proves Hecaton's local connection envelope only; upstream OpenAI quota, model
+proves Hecaton's local connection envelope. A separate native-host real-API
+burst passed 100/100 unique Luna requests with 2.546-second total p95 latency,
+0.215 CPU-seconds, and 22.19 MiB RSS high-water. Upstream OpenAI quota, model
 latency, availability, answer quality, and cost remain independent limits.
 
 ## Authentication modes
