@@ -121,6 +121,21 @@ tokens, and only one of 50 identical burst jobs reported a prompt-cache read.
 Treat upstream prompt caching as an optimization, not as response caching or
 request coalescing.
 
+### Help us find the next verified peak
+
+We welcome a community-run **8-vCPU/16-GiB real-API capacity certificate**.
+The maintainers do not currently have the budget to fund a larger paid OpenAI
+load test, so the maximum real concurrency above 100 remains unknown.
+
+If you have an authorized test host and your own funded OpenAI API project,
+please test in bounded stages, use unique requests, disable retries, set a hard
+spend limit, and stop on unexpected errors or resource pressure. Never share or
+commit an API key. A useful report includes the exact Hecaton commit, model and
+account limits, request/output profile, admitted and completed counts,
+p50/p95/p99 latency, 429/5xx totals, token usage, CPU, RSS, descriptors, and
+connections. Open an issue or pull request with redacted, reproducible evidence.
+The detailed certificate checklist is in [`docs/CAPACITY.md`](docs/CAPACITY.md).
+
 See [`docs/BENCHMARK.md`](docs/BENCHMARK.md) and
 [`docs/CAPACITY.md`](docs/CAPACITY.md) for the workload definitions, numbers,
 and claim boundaries.

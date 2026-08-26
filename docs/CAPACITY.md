@@ -126,6 +126,39 @@ extrapolation. The implementation accepts a configured direct limit up to
 the highest real, representative concurrency that has passed its own sustained
 quota, latency, cancellation, memory, descriptor, and failure-rate gate.
 
+### Community certificate wanted: 8 vCPU / 16 GiB
+
+Contributions are welcome from operators who can fund and authorize a larger
+real-API test. The maintainers cannot currently fund enough paid calls to find
+the maximum real concurrency on an 8-vCPU/16-GiB host. Contributors must use
+their own OpenAI project and approved quota; do not share credentials, use a
+public service, rotate accounts to bypass limits, or include secrets in an
+issue, pull request, log, or evidence bundle.
+
+A comparable certificate should:
+
+1. Build an exact public Hecaton commit and run one isolated gateway with an
+   owner-only secret projection, no public listener, and explicit CPU, memory,
+   PID, and descriptor bounds.
+2. Set a hard call/token/spend budget before testing. Run one canary, then
+   increase concurrency in declared stages such as 200, 400, 800, and at most
+   the current 1,024-slot guardrail. Never retry a paid request automatically.
+3. Use unique, bounded prompts with a published workload definition. Exercise
+   both JSON and typed SSE, validate every terminal answer, and record whether
+   any cached input was reported.
+4. Stop at the first failed stage or unexpected resource condition. Report
+   Hecaton rejections separately from upstream 429/5xx, timeouts, and model
+   latency; do not hide failures by queueing or lowering the requested count.
+5. Publish redacted evidence for commit/model identity, account limit headers,
+   request and completion counts, p50/p95/p99/max TTFB and total latency, token
+   usage, wall time, CPU-seconds, RSS/cgroup memory, descriptors, connections,
+   cancellation/drain behavior, and checksum verification.
+
+The highest stage satisfying its declared correctness, latency, resource, and
+error gates becomes a new verified result. It still applies only to that model,
+project tier, region, prompt/output distribution, and test duration. A short
+burst must not be presented as sustained production capacity.
+
 ## Example
 
 Assume 180-second jobs, six model calls/job, 40,000 tokens/job, 12 worker slots,
