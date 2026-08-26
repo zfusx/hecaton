@@ -13,11 +13,18 @@ import (
 	"time"
 
 	"github.com/zfusx/hecaton/internal/domain"
+	directresponses "github.com/zfusx/hecaton/internal/responses"
 	"github.com/zfusx/hecaton/internal/service"
 	"github.com/zfusx/hecaton/internal/store"
 )
 
 const responsePollInterval = 100 * time.Millisecond
+
+const (
+	responsesLaneHeader  = "X-Hecaton-Execution-Lane"
+	responsesLaneDirect  = "direct"
+	responsesLaneDurable = "durable"
+)
 
 type createResponseRequest struct {
 	Model  string
@@ -113,6 +120,15 @@ func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if s.responseLane(r) == responsesLaneDirect {
+		if s.responsesDraining.Load() {
+			writeResponsesError(w, http.StatusServiceUnavailable, "server_error", nil,
+				"service_unavailable", "Service is shutting down.")
+			return
+		}
+		s.createDirectResponse(w, r, request)
+		return
+	}
 
 	job, _, err := s.manager.Submit(domain.SubmitRequest{
 		Prompt: request.Input, Model: request.Model, Sandbox: "workspace-write",
@@ -137,6 +153,84 @@ func (s *Server) createResponse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, responseFromJob(job))
+}
+
+func (s *Server) createDirectResponse(w http.ResponseWriter, r *http.Request, request createResponseRequest) {
+	upstreamRequest := directresponses.Request{Model: request.Model, Input: request.Input}
+	if !request.Stream {
+		response, err := s.opts.ResponsesUpstream.CreateJSON(r.Context(), upstreamRequest)
+		if err != nil {
+			s.writeDirectResponsesError(w, err)
+			return
+		}
+		if !validUpstreamJSONResponse(response.StatusCode, response.Body) {
+			s.writeDirectResponsesError(w, directresponses.ErrInvalidUpstreamResponse)
+			return
+		}
+		copyResponseHeaders(w.Header(), response.Header)
+		w.WriteHeader(response.StatusCode)
+		_, _ = w.Write(response.Body)
+		return
+	}
+
+	response, err := s.opts.ResponsesUpstream.CreateStream(r.Context(), upstreamRequest)
+	if err != nil {
+		s.writeDirectResponsesError(w, err)
+		return
+	}
+	if response.Events == nil {
+		if response.StatusCode >= 200 && response.StatusCode < 300 ||
+			!validUpstreamJSONResponse(response.StatusCode, response.JSONBody) {
+			s.writeDirectResponsesError(w, directresponses.ErrInvalidUpstreamResponse)
+			return
+		}
+		copyResponseHeaders(w.Header(), response.Header)
+		w.WriteHeader(response.StatusCode)
+		_, _ = w.Write(response.JSONBody)
+		return
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 || len(response.JSONBody) != 0 {
+		_ = response.Events.Close()
+		s.writeDirectResponsesError(w, directresponses.ErrInvalidUpstreamResponse)
+		return
+	}
+
+	flusher := w.(http.Flusher)
+	copyResponseHeaders(w.Header(), response.Header)
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(response.StatusCode)
+	flusher.Flush()
+	if _, err := response.Events.Relay(w, flusher.Flush); err != nil && !errors.Is(err, context.Canceled) {
+		s.opts.Logger.Printf("direct Responses stream relay failed")
+	}
+}
+
+func validUpstreamJSONResponse(status int, body json.RawMessage) bool {
+	return status >= 200 && status <= 599 && len(body) > 0 && json.Valid(body)
+}
+
+func copyResponseHeaders(target, source http.Header) {
+	for name, values := range source {
+		if !allowedDirectResponseHeader(name) {
+			continue
+		}
+		for _, value := range values {
+			target.Add(name, value)
+		}
+	}
+}
+
+func allowedDirectResponseHeader(name string) bool {
+	switch http.CanonicalHeaderKey(name) {
+	case "Content-Type", "Openai-Processing-Ms", "Retry-After", "X-Request-Id",
+		"X-Ratelimit-Limit-Requests", "X-Ratelimit-Limit-Tokens",
+		"X-Ratelimit-Remaining-Requests", "X-Ratelimit-Remaining-Tokens",
+		"X-Ratelimit-Reset-Requests", "X-Ratelimit-Reset-Tokens":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) decodeResponseRequest(w http.ResponseWriter, r *http.Request) (createResponseRequest, bool) {
@@ -185,10 +279,16 @@ func (s *Server) decodeResponseRequest(w http.ResponseWriter, r *http.Request) (
 		!decodeRequiredString(w, fields, "input", &request.Input) {
 		return createResponseRequest{}, false
 	}
-	if request.Model == "" {
+	if strings.TrimSpace(request.Model) == "" {
 		param := "model"
 		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", &param,
 			"invalid_value", "Invalid value for 'model'.")
+		return createResponseRequest{}, false
+	}
+	if strings.TrimSpace(request.Input) == "" {
+		param := "input"
+		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", &param,
+			"invalid_value", "Invalid value for 'input'.")
 		return createResponseRequest{}, false
 	}
 	if raw, exists := fields["stream"]; exists {
@@ -379,10 +479,12 @@ func (w *responseEventWriter) send(eventType string, fields map[string]any) erro
 }
 
 func (s *Server) authorizeResponses(next http.Handler) http.Handler {
-	if s.opts.GatewayToken == "" {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(responsesLaneHeader, s.responseLane(r))
+		if s.opts.GatewayToken == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		valid := ok && strings.EqualFold(scheme, "Bearer") && len(token) == len(s.opts.GatewayToken) &&
 			subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.GatewayToken)) == 1
@@ -394,6 +496,47 @@ func (s *Server) authorizeResponses(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) responseLane(r *http.Request) string {
+	if s.opts.ResponsesUpstream != nil && r.Header.Get("Idempotency-Key") == "" {
+		return responsesLaneDirect
+	}
+	return responsesLaneDurable
+}
+
+func (s *Server) writeDirectResponsesError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		if s.responsesDraining.Load() {
+			writeResponsesError(w, http.StatusServiceUnavailable, "server_error", nil,
+				"service_unavailable", "Service is shutting down.")
+		}
+		return
+	case errors.Is(err, directresponses.ErrFastLaneFull):
+		w.Header().Set("Retry-After", "1")
+		writeResponsesError(w, http.StatusTooManyRequests, "rate_limit_error", nil,
+			"fast_lane_full", "Direct response capacity is full.")
+	case errors.Is(err, directresponses.ErrUpstreamUnavailable):
+		writeResponsesError(w, http.StatusBadGateway, "server_error", nil,
+			"upstream_unavailable", "Upstream service is unavailable.")
+	case errors.Is(err, directresponses.ErrUpstreamTimeout):
+		writeResponsesError(w, http.StatusGatewayTimeout, "server_error", nil,
+			"upstream_timeout", "Upstream service timed out.")
+	case errors.Is(err, directresponses.ErrResponseTooLarge):
+		writeResponsesError(w, http.StatusBadGateway, "server_error", nil,
+			"upstream_response_too_large", "Upstream response is too large.")
+	case errors.Is(err, directresponses.ErrInvalidUpstreamResponse):
+		writeResponsesError(w, http.StatusBadGateway, "server_error", nil,
+			"invalid_upstream_response", "Upstream response is invalid.")
+	case errors.Is(err, directresponses.ErrInvalidRequest):
+		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", nil,
+			"invalid_value", "Invalid direct response request.")
+	default:
+		s.opts.Logger.Printf("direct Responses request failed")
+		writeResponsesError(w, http.StatusInternalServerError, "server_error", nil,
+			"internal_error", "Internal service error.")
+	}
 }
 
 func (s *Server) writeResponsesServiceError(w http.ResponseWriter, err error) {

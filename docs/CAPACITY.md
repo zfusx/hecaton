@@ -69,9 +69,16 @@ remain on the existing Codex lane.
 
 This makes 4 vCPU and 8 GB a reasonable local target: the gateway holds
 goroutines, sockets, bounded buffers, and transport state while model
-computation remains upstream. It is not yet a result. T-037 must prove 200
-simultaneous fake-upstream arrivals, and T-038 must measure the gateway inside
-a Docker 4-CPU/8-GB limit with peak RSS below 4 GB. The complete gates are in
+computation remains upstream. T-037 now proves 200 simultaneous public
+fake-upstream requests—100 JSON and 100 SSE—with no application queue, Codex
+runner, or workspace. Five race runs measured peak/drain at 409/7 file
+descriptors, 1007/4 goroutines, and 9.01-10.25/4.33-5.46 MiB Go heap-in-use.
+T-038 completes the exact Docker envelope: one reproducible fake-only run
+admitted and completed 200/200, measured 59.864 ms p95 and 60.093 ms maximum
+arrival, rejected request 201 in 101.375 microseconds, and recorded 25.9 MiB
+process RSS high-water plus zero OOM events under enforced four-CPU and 8-GiB
+cgroups. Readiness passed before and after, and the evidence bundle's SHA-256
+manifest verified. The complete gates are in
 `RESPONSES_FAST_LANE_CONTRACT.md`.
 
 “Without waiting” means no Hecaton application queue: admission either starts

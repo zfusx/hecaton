@@ -13,6 +13,17 @@ behavior against a deterministic fake upstream. It does not prove an OpenAI
 project's request/token quota, model latency, availability, answer quality, or
 cost ceiling.
 
+T-035 implements the internal client side of this contract behind
+`internal/responses.Upstream`: file-projected credential validation, one shared
+pooled transport, immediate bounded admission, bounded validated JSON, and a
+complete-event typed SSE relay with cancellation and redacted failures. It is
+wired into the public handler by T-036 behind exact fail-closed hybrid startup.
+Validated non-idempotent JSON/SSE uses the direct client; idempotent requests
+remain durable. Durable mode reads no direct credential and remains the
+default. T-037 now certifies the portable 200-client handler/resource harness;
+T-038 certifies the exact 4-vCPU/8-GB cgroup and process-RSS envelope in a
+credential-free scratch container with one reproducible, checksummed runner.
+
 ## Execution lanes
 
 | Lane | Use | Local execution | Durability |
@@ -231,5 +242,34 @@ certificate may be described as “Hecaton supports 200 simultaneous direct
 Responses connections in the tested 4-vCPU/8-GB envelope.” It must not be
 described as 200 guaranteed simultaneous OpenAI generations until a separately
 approved account-quota and paid-response test passes.
+
+T-037 slice 1 implements the always-on real-client JSON barrier portion. Five
+local race runs each observed exactly 200 simultaneous fake-upstream calls,
+200/200 completion after release, and immediate pre-transport rejection of
+request 201. T-037 slice 2 drives 100 JSON and 100 typed SSE clients through
+the public Hecaton handler and observes all 200 simultaneously inside a
+capacity-aware fake upstream. It verifies direct-lane status, ordered events,
+exact 100/100/200 completion, immediate HTTP rejection of request 201, and
+zero Manager queue lifecycle. T-037 slice 3 cancels a held public streaming
+request, observes exact upstream-context cancellation and slot reuse, and uses
+a sentinel Runner plus dedicated data root to require zero durable jobs,
+Runner invocations, or workspace entries in both public tests. T-037 slice 4
+adds portable measurements around the same 200 held public connections. Five
+race runs record file descriptors at 7/409/7, goroutines at 4/1007/4, and Go
+heap-in-use at 1.00-2.75/9.01-10.25/4.33-5.46 MiB for baseline/peak/drain.
+All local harness gates pass and T-037 is complete. T-038 slice 1 runs that
+public barrier in a credential-free scratch container with exact four-CPU and
+8-GiB cgroup limits. It validates the limits in-test, records process RSS plus
+cgroup memory/CPU/OOM state, admits and completes 200/200, and reports a
+24.0-MiB RSS high-water with zero OOM events. T-038 slice 2 adds and executes
+the final `tools/responses-certificate/run.sh` boundary. Its successful run
+records Go/Docker/source versions, exact commands and limits, full fake-only
+module/format/vet/race/build results, readiness before and after, exact
+100-JSON/100-SSE/200-total reconciliation, cancellation, cgroup/RSS/FD/
+goroutine/heap samples, and verified SHA-256 manifests. Under exact four-CPU
+and 8-GiB cgroups, p95/max arrival was 59.864/60.093 ms, request 201 was
+rejected in 101.375 microseconds, RSS high-water was 25.9 MiB, cgroup memory
+peak was 22.9 MiB, and OOM/OOM-kill counters were zero. T-038 and the local
+certificate are complete.
 
 Primary API reference: [OpenAI Create a model response](https://developers.openai.com/api/reference/cli/resources/responses/methods/create).

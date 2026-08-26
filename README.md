@@ -198,6 +198,17 @@ curl --fail-with-body \
 The full request, response, error, and SSE contract is documented in
 [`API_CONTRACT.md`](API_CONTRACT.md).
 
+`RESPONSES_MODE=durable` is the default and uses the normal job lifecycle.
+Exact opt-in `hybrid` sends validated requests without `Idempotency-Key`
+through one bounded pooled HTTP/SSE client; idempotent requests remain durable.
+Hybrid startup requires an owner-only secret projection named by
+`RESPONSES_OPENAI_API_KEY_FILE`. Hecaton does not retry, cache, coalesce, or
+fall back across lanes. The portable 200-client fake-upstream harness passes;
+the Docker-constrained certificate also passes with 200/200 clients on exactly
+4 vCPU and 8 GiB, 25.9 MiB process RSS high-water, and zero OOM events. This
+proves Hecaton's local connection envelope only; upstream OpenAI quota, model
+latency, availability, answer quality, and cost remain independent limits.
+
 ## Authentication modes
 
 ### Subscription mode

@@ -286,7 +286,13 @@ requires tests and a matching contract update.
 T-034 freezes a future opt-in direct lane as a deliberate exception to the
 Manager/QueueStore lifecycle. That exception exists only in hybrid Responses
 mode and only for answer-only requests without `Idempotency-Key`. Durable mode,
-the jobs API, and the Codex runner contract remain unchanged.
+the jobs API, and the Codex runner contract remain unchanged. T-035 implements
+the internal bounded JSON/SSE upstream capability. T-036 implements exact
+opt-in configuration, projected-credential startup, direct JSON/SSE routing,
+durable idempotency selection, classified errors, lane headers, and shutdown
+closure. Durable remains the default. The hybrid path has passed the T-037
+portable 200-client harness and the T-038 reproducible 4-vCPU/8-GB Docker
+resource certificate; these prove local connection capacity, not OpenAI quota.
 
 ## Compatibility
 

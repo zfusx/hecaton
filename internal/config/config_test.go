@@ -21,6 +21,7 @@ func validConfig() Config {
 		MaxEventsPerJob:     1,
 		CodexRunner:         "exec",
 		CodexAuthMode:       "subscription",
+		ResponsesMode:       ResponsesModeDurable,
 		AvgJobSeconds:       1,
 		AvgModelCallsPerJob: 1,
 		AvgTokensPerJob:     1,
@@ -88,5 +89,105 @@ func TestLoadRejectsMalformedEnvironment(t *testing.T) {
 	t.Setenv("WORKER_CONCURRENCY", "many")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "WORKER_CONCURRENCY") {
 		t.Fatalf("Load() error = %v", err)
+	}
+}
+
+func TestLoadResponsesDurableModeDoesNotReadDirectConfiguration(t *testing.T) {
+	t.Setenv("GATEWAY_API_TOKEN", "test-only")
+	t.Setenv("RESPONSES_MODE", ResponsesModeDurable)
+	t.Setenv("RESPONSES_OPENAI_API_KEY_FILE", "relative/secret")
+	t.Setenv("RESPONSES_MAX_INFLIGHT", "not-a-number")
+	t.Setenv("RESPONSES_REQUEST_TIMEOUT", "not-a-duration")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ResponsesCredentialFile != "" {
+		t.Fatalf("ResponsesCredentialFile = %q, want empty", cfg.ResponsesCredentialFile)
+	}
+	if cfg.ResponsesMaxInflight != 200 || cfg.ResponsesRequestTimeout != 15*time.Minute {
+		t.Fatalf("direct defaults = (%d, %s), want (200, 15m)",
+			cfg.ResponsesMaxInflight, cfg.ResponsesRequestTimeout)
+	}
+}
+
+func TestLoadResponsesHybridMode(t *testing.T) {
+	t.Setenv("GATEWAY_API_TOKEN", "test-only")
+	t.Setenv("RESPONSES_MODE", ResponsesModeHybrid)
+	t.Setenv("RESPONSES_OPENAI_API_KEY_FILE", "/run/credentials/responses-key")
+	t.Setenv("RESPONSES_MAX_INFLIGHT", "201")
+	t.Setenv("RESPONSES_REQUEST_TIMEOUT", "2m")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.ResponsesCredentialFile != "/run/credentials/responses-key" {
+		t.Fatalf("ResponsesCredentialFile = %q", cfg.ResponsesCredentialFile)
+	}
+	if cfg.ResponsesMaxInflight != 201 || cfg.ResponsesRequestTimeout != 2*time.Minute {
+		t.Fatalf("direct settings = (%d, %s), want (201, 2m)",
+			cfg.ResponsesMaxInflight, cfg.ResponsesRequestTimeout)
+	}
+}
+
+func TestValidateResponsesConfiguration(t *testing.T) {
+	tests := []struct {
+		name       string
+		configure  func(*Config)
+		wantDetail string
+	}{
+		{
+			name: "unknown mode",
+			configure: func(cfg *Config) {
+				cfg.ResponsesMode = "automatic"
+			},
+			wantDetail: "RESPONSES_MODE",
+		},
+		{
+			name: "missing credential path",
+			configure: func(cfg *Config) {
+				cfg.ResponsesMode = ResponsesModeHybrid
+			},
+			wantDetail: "RESPONSES_OPENAI_API_KEY_FILE",
+		},
+		{
+			name: "relative credential path",
+			configure: func(cfg *Config) {
+				cfg.ResponsesMode = ResponsesModeHybrid
+				cfg.ResponsesCredentialFile = "relative/key"
+			},
+			wantDetail: "RESPONSES_OPENAI_API_KEY_FILE",
+		},
+		{
+			name: "zero admission",
+			configure: func(cfg *Config) {
+				cfg.ResponsesMode = ResponsesModeHybrid
+				cfg.ResponsesCredentialFile = "/run/credentials/key"
+			},
+			wantDetail: "RESPONSES_MAX_INFLIGHT",
+		},
+		{
+			name: "short timeout",
+			configure: func(cfg *Config) {
+				cfg.ResponsesMode = ResponsesModeHybrid
+				cfg.ResponsesCredentialFile = "/run/credentials/key"
+				cfg.ResponsesMaxInflight = 1
+				cfg.ResponsesRequestTimeout = time.Millisecond
+			},
+			wantDetail: "RESPONSES_REQUEST_TIMEOUT",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := validConfig()
+			test.configure(&cfg)
+			err := cfg.Validate()
+			if err == nil || !strings.Contains(err.Error(), test.wantDetail) {
+				t.Fatalf("Validate() error = %v, want detail %q", err, test.wantDetail)
+			}
+		})
 	}
 }

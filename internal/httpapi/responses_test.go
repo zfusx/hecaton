@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/zfusx/hecaton/internal/domain"
+	directresponses "github.com/zfusx/hecaton/internal/responses"
 	"github.com/zfusx/hecaton/internal/service"
 	"github.com/zfusx/hecaton/internal/store"
 )
@@ -23,6 +25,9 @@ func TestResponsesNonStreamingUsesDurableJobLifecycle(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != http.StatusOK {
 		t.Fatalf("create response status = %d, body = %s", response.Code, response.Body.String())
+	}
+	if lane := response.Header().Get(responsesLaneHeader); lane != responsesLaneDurable {
+		t.Fatalf("execution lane = %q, want durable", lane)
 	}
 
 	var created responseObject
@@ -77,6 +82,192 @@ func TestResponsesNonStreamingUsesDurableJobLifecycle(t *testing.T) {
 	}
 }
 
+func TestResponsesHybridDirectJSONBypassesManager(t *testing.T) {
+	upstream := &routingResponsesUpstream{jsonResponse: directresponses.JSONResponse{
+		StatusCode: http.StatusCreated,
+		Header: http.Header{
+			"Content-Type": {"application/json"},
+			"X-Request-Id": {"upstream-request"},
+			"Set-Cookie":   {"must-not-pass"},
+		},
+		Body: json.RawMessage(`{"id":"resp_upstream","object":"response","status":"completed"}`),
+	}}
+	manager, handler := newResponsesTestServerWithUpstream(t, upstream)
+	request := authorizedRequest(http.MethodPost, "/v1/responses",
+		`{"model":"test-model","input":"direct answer"}`)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusCreated || response.Header().Get(responsesLaneHeader) != responsesLaneDirect ||
+		response.Header().Get("X-Request-Id") != "upstream-request" || response.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("direct response = status %d, headers %#v, body %s",
+			response.Code, response.Header(), response.Body.String())
+	}
+	if response.Body.String() != string(upstream.jsonResponse.Body) {
+		t.Fatalf("direct body = %s", response.Body.String())
+	}
+	if manager.Counters().Submitted != 0 || len(upstream.jsonRequests) != 1 ||
+		upstream.jsonRequests[0].Model != "test-model" || upstream.jsonRequests[0].Input != "direct answer" {
+		t.Fatalf("manager counters = %#v, upstream requests = %#v", manager.Counters(), upstream.jsonRequests)
+	}
+}
+
+func TestResponsesHybridIdempotencySelectsDurableLane(t *testing.T) {
+	upstream := &routingResponsesUpstream{jsonError: errors.New("direct lane must not be called")}
+	manager, handler := newResponsesTestServerWithUpstream(t, upstream)
+	request := authorizedRequest(http.MethodPost, "/v1/responses",
+		`{"model":"test-model","input":"durable answer"}`)
+	request.Header.Set("Idempotency-Key", "durable-answer")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusOK || response.Header().Get(responsesLaneHeader) != responsesLaneDurable {
+		t.Fatalf("durable response = status %d, headers %#v, body %s",
+			response.Code, response.Header(), response.Body.String())
+	}
+	if manager.Counters().Submitted != 1 || len(upstream.jsonRequests) != 0 || len(upstream.streamRequests) != 0 {
+		t.Fatalf("manager counters = %#v, upstream = %#v", manager.Counters(), upstream)
+	}
+}
+
+func TestResponsesHybridDirectStreamRelaysTypedEvents(t *testing.T) {
+	source := &routingEventSource{events: []directresponses.StreamEvent{
+		{Type: "response.created", Data: json.RawMessage(`{"type":"response.created","sequence_number":0}`)},
+		{Type: "response.output_text.delta", Data: json.RawMessage(`{"type":"response.output_text.delta","delta":"hello","sequence_number":1}`)},
+		{Type: "response.completed", Data: json.RawMessage(`{"type":"response.completed","sequence_number":2}`)},
+	}}
+	upstream := &routingResponsesUpstream{streamResponse: directresponses.StreamResponse{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Events:     source,
+	}}
+	manager, handler := newResponsesTestServerWithUpstream(t, upstream)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, authorizedRequest(http.MethodPost, "/v1/responses",
+		`{"model":"test-model","input":"stream direct","stream":true}`))
+
+	if response.Code != http.StatusOK || response.Header().Get(responsesLaneHeader) != responsesLaneDirect ||
+		response.Header().Get("Content-Type") != "text/event-stream" || !source.closed {
+		t.Fatalf("stream response = status %d, headers %#v, closed %t, body %s",
+			response.Code, response.Header(), source.closed, response.Body.String())
+	}
+	for _, eventType := range []string{"response.created", "response.output_text.delta", "response.completed"} {
+		if !strings.Contains(response.Body.String(), "event: "+eventType+"\n") {
+			t.Fatalf("stream is missing %s: %s", eventType, response.Body.String())
+		}
+	}
+	if manager.Counters().Submitted != 0 || len(upstream.streamRequests) != 1 {
+		t.Fatalf("manager counters = %#v, stream requests = %#v", manager.Counters(), upstream.streamRequests)
+	}
+}
+
+func TestResponsesHybridDirectErrorsAreClassified(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		status     int
+		code       string
+		retryAfter string
+	}{
+		{name: "full", err: directresponses.ErrFastLaneFull, status: http.StatusTooManyRequests, code: "fast_lane_full", retryAfter: "1"},
+		{name: "unavailable", err: directresponses.ErrUpstreamUnavailable, status: http.StatusBadGateway, code: "upstream_unavailable"},
+		{name: "timeout", err: directresponses.ErrUpstreamTimeout, status: http.StatusGatewayTimeout, code: "upstream_timeout"},
+		{name: "oversized", err: directresponses.ErrResponseTooLarge, status: http.StatusBadGateway, code: "upstream_response_too_large"},
+		{name: "malformed", err: directresponses.ErrInvalidUpstreamResponse, status: http.StatusBadGateway, code: "invalid_upstream_response"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := &routingResponsesUpstream{jsonError: test.err}
+			manager, handler := newResponsesTestServerWithUpstream(t, upstream)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, authorizedRequest(http.MethodPost, "/v1/responses",
+				`{"model":"test-model","input":"direct"}`))
+			if response.Code != test.status || response.Header().Get("Retry-After") != test.retryAfter ||
+				response.Header().Get(responsesLaneHeader) != responsesLaneDirect {
+				t.Fatalf("response = status %d, headers %#v, body %s", response.Code, response.Header(), response.Body.String())
+			}
+			var apiError responsesError
+			if err := json.Unmarshal(response.Body.Bytes(), &apiError); err != nil {
+				t.Fatal(err)
+			}
+			if apiError.Error.Code != test.code || manager.Counters().Submitted != 0 {
+				t.Fatalf("error = %#v, counters = %#v", apiError, manager.Counters())
+			}
+		})
+	}
+}
+
+func TestResponsesHybridUpstreamHTTPErrorsPassThrough(t *testing.T) {
+	body := json.RawMessage(`{"error":{"message":"rate limited","type":"rate_limit_error","param":null,"code":"rate_limit_exceeded"}}`)
+	tests := []struct {
+		name     string
+		request  string
+		upstream *routingResponsesUpstream
+	}{
+		{
+			name:    "json",
+			request: `{"model":"test-model","input":"direct"}`,
+			upstream: &routingResponsesUpstream{jsonResponse: directresponses.JSONResponse{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"7"}},
+				Body:       body,
+			}},
+		},
+		{
+			name:    "stream",
+			request: `{"model":"test-model","input":"direct","stream":true}`,
+			upstream: &routingResponsesUpstream{streamResponse: directresponses.StreamResponse{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Content-Type": {"application/json"}, "Retry-After": {"7"}},
+				JSONBody:   body,
+			}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			manager, handler := newResponsesTestServerWithUpstream(t, test.upstream)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, authorizedRequest(http.MethodPost, "/v1/responses", test.request))
+			if response.Code != http.StatusTooManyRequests || response.Body.String() != string(body) ||
+				response.Header().Get("Retry-After") != "7" ||
+				response.Header().Get(responsesLaneHeader) != responsesLaneDirect {
+				t.Fatalf("response = status %d, headers %#v, body %s", response.Code, response.Header(), response.Body.String())
+			}
+			if manager.Counters().Submitted != 0 {
+				t.Fatalf("upstream error fell back to Manager: %#v", manager.Counters())
+			}
+		})
+	}
+}
+
+func TestResponsesHybridShutdownRejectsNewDirectWork(t *testing.T) {
+	upstream := &routingResponsesUpstream{}
+	manager, api := newResponsesTestAPI(t, upstream)
+	api.BeginShutdown()
+
+	response := httptest.NewRecorder()
+	api.Handler().ServeHTTP(response, authorizedRequest(http.MethodPost, "/v1/responses",
+		`{"model":"test-model","input":"do not start"}`))
+	if response.Code != http.StatusServiceUnavailable ||
+		response.Header().Get(responsesLaneHeader) != responsesLaneDirect {
+		t.Fatalf("response = status %d, headers %#v, body %s", response.Code, response.Header(), response.Body.String())
+	}
+	var apiError responsesError
+	if err := json.Unmarshal(response.Body.Bytes(), &apiError); err != nil {
+		t.Fatal(err)
+	}
+	if apiError.Error.Code != "service_unavailable" || manager.Counters().Submitted != 0 ||
+		len(upstream.jsonRequests) != 0 || len(upstream.streamRequests) != 0 {
+		t.Fatalf("error = %#v, counters = %#v, upstream = %#v", apiError, manager.Counters(), upstream)
+	}
+
+	ready := httptest.NewRecorder()
+	api.Handler().ServeHTTP(ready, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if ready.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness = status %d, body %s", ready.Code, ready.Body.String())
+	}
+}
+
 func TestResponsesStreamingEmitsTruthfulTypedEvents(t *testing.T) {
 	_, handler := newResponsesTestServer(t)
 	response := httptest.NewRecorder()
@@ -123,7 +314,8 @@ func TestResponsesStreamingEmitsTruthfulTypedEvents(t *testing.T) {
 }
 
 func TestResponsesRejectUnsupportedAndInvalidRequestsBeforeSubmit(t *testing.T) {
-	manager, handler := newResponsesTestServer(t)
+	upstream := &routingResponsesUpstream{}
+	manager, handler := newResponsesTestServerWithUpstream(t, upstream)
 	tests := []struct {
 		name  string
 		body  string
@@ -134,6 +326,7 @@ func TestResponsesRejectUnsupportedAndInvalidRequestsBeforeSubmit(t *testing.T) 
 		{name: "multimodal", body: `{"model":"test-model","input":[]}`, code: "invalid_type", param: "input"},
 		{name: "missing model", body: `{"input":"x"}`, code: "required_parameter", param: "model"},
 		{name: "empty model", body: `{"model":"","input":"x"}`, code: "invalid_value", param: "model"},
+		{name: "blank model", body: `{"model":"  ","input":"x"}`, code: "invalid_value", param: "model"},
 		{name: "blank input", body: `{"model":"test-model","input":"   "}`, code: "invalid_value", param: "input"},
 		{name: "null stream", body: `{"model":"test-model","input":"x","stream":null}`, code: "invalid_type", param: "stream"},
 	}
@@ -156,6 +349,9 @@ func TestResponsesRejectUnsupportedAndInvalidRequestsBeforeSubmit(t *testing.T) 
 	}
 	if manager.Counters().Submitted != 0 {
 		t.Fatalf("invalid requests submitted jobs: %#v", manager.Counters())
+	}
+	if len(upstream.jsonRequests) != 0 || len(upstream.streamRequests) != 0 {
+		t.Fatalf("invalid requests reached direct upstream: %#v", upstream)
 	}
 }
 
@@ -243,6 +439,15 @@ func TestResponsesStreamingFailureHasNoOutputEvents(t *testing.T) {
 }
 
 func newResponsesTestServer(t *testing.T) (*service.Manager, http.Handler) {
+	return newResponsesTestServerWithUpstream(t, nil)
+}
+
+func newResponsesTestServerWithUpstream(t *testing.T, upstream directresponses.Upstream) (*service.Manager, http.Handler) {
+	manager, api := newResponsesTestAPI(t, upstream)
+	return manager, api.Handler()
+}
+
+func newResponsesTestAPI(t *testing.T, upstream directresponses.Upstream) (*service.Manager, *Server) {
 	t.Helper()
 	jobStore, err := store.Open(t.TempDir())
 	if err != nil {
@@ -255,8 +460,72 @@ func newResponsesTestServer(t *testing.T) (*service.Manager, http.Handler) {
 		t.Fatal(err)
 	}
 	t.Cleanup(manager.Stop)
-	handler := New(manager, Options{GatewayToken: "test-token", PromptMaxBytes: 1024}).Handler()
-	return manager, handler
+	api := New(manager, Options{
+		GatewayToken: "test-token", PromptMaxBytes: 1024, ResponsesUpstream: upstream,
+	})
+	return manager, api
+}
+
+type routingResponsesUpstream struct {
+	jsonResponse   directresponses.JSONResponse
+	streamResponse directresponses.StreamResponse
+	jsonError      error
+	streamError    error
+	jsonRequests   []directresponses.Request
+	streamRequests []directresponses.Request
+}
+
+func (upstream *routingResponsesUpstream) CreateJSON(_ context.Context, request directresponses.Request) (directresponses.JSONResponse, error) {
+	upstream.jsonRequests = append(upstream.jsonRequests, request)
+	return upstream.jsonResponse, upstream.jsonError
+}
+
+func (upstream *routingResponsesUpstream) CreateStream(_ context.Context, request directresponses.Request) (directresponses.StreamResponse, error) {
+	upstream.streamRequests = append(upstream.streamRequests, request)
+	return upstream.streamResponse, upstream.streamError
+}
+
+func (*routingResponsesUpstream) CloseIdleConnections() {}
+
+type routingEventSource struct {
+	events []directresponses.StreamEvent
+	next   int
+	closed bool
+}
+
+func (source *routingEventSource) Next() (directresponses.StreamEvent, error) {
+	if source.next >= len(source.events) {
+		return directresponses.StreamEvent{}, io.EOF
+	}
+	event := source.events[source.next]
+	source.next++
+	return event, nil
+}
+
+func (source *routingEventSource) Relay(writer io.Writer, flush func()) (directresponses.StreamStats, error) {
+	defer source.Close()
+	stats := directresponses.StreamStats{}
+	for {
+		event, err := source.Next()
+		if errors.Is(err, io.EOF) {
+			return stats, nil
+		}
+		if err != nil {
+			return stats, err
+		}
+		written, err := event.WriteTo(writer)
+		stats.Events++
+		stats.Bytes += written
+		if err != nil {
+			return stats, err
+		}
+		flush()
+	}
+}
+
+func (source *routingEventSource) Close() error {
+	source.closed = true
+	return nil
 }
 
 type blockingResponsesRunner struct {

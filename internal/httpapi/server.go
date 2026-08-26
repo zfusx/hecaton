@@ -10,25 +10,29 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/zfusx/hecaton/internal/capacity"
 	"github.com/zfusx/hecaton/internal/domain"
+	"github.com/zfusx/hecaton/internal/responses"
 	"github.com/zfusx/hecaton/internal/service"
 	"github.com/zfusx/hecaton/internal/store"
 )
 
 type Options struct {
-	GatewayToken   string
-	PromptMaxBytes int64
-	Capacity       capacity.Input
-	Logger         *log.Logger
+	GatewayToken      string
+	PromptMaxBytes    int64
+	ResponsesUpstream responses.Upstream
+	Capacity          capacity.Input
+	Logger            *log.Logger
 }
 
 type Server struct {
-	manager *service.Manager
-	opts    Options
-	handler http.Handler
+	manager           *service.Manager
+	opts              Options
+	handler           http.Handler
+	responsesDraining atomic.Bool
 }
 
 func New(manager *service.Manager, opts Options) *Server {
@@ -54,11 +58,21 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// BeginShutdown closes direct-lane admission before HTTP draining starts.
+// Active calls are canceled by their server request contexts.
+func (s *Server) BeginShutdown() {
+	s.responsesDraining.Store(true)
+}
+
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) ready(w http.ResponseWriter, _ *http.Request) {
+	if s.opts.ResponsesUpstream != nil && s.responsesDraining.Load() {
+		writeError(w, http.StatusServiceUnavailable, "not_ready", "service is not ready")
+		return
+	}
 	if err := s.manager.Ready(); err != nil {
 		s.opts.Logger.Printf("readiness failed: %v", err)
 		writeError(w, http.StatusServiceUnavailable, "not_ready", "service is not ready")

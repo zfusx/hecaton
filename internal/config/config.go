@@ -11,55 +11,67 @@ import (
 	"time"
 )
 
+const (
+	ResponsesModeDurable = "durable"
+	ResponsesModeHybrid  = "hybrid"
+)
+
 type Config struct {
-	ListenAddr          string
-	GatewayToken        string
-	AllowInsecure       bool
-	DataDir             string
-	WorkerConcurrency   int
-	QueueCapacity       int
-	JobTimeout          time.Duration
-	ShutdownTimeout     time.Duration
-	PromptMaxBytes      int64
-	EventLineMaxBytes   int
-	ResultMaxBytes      int64
-	MaxEventsPerJob     uint64
-	CodexBin            string
-	CodexRunner         string
-	CodexModel          string
-	CodexAuthMode       string
-	CodexHome           string
-	JobTemplateDir      string
-	OpenAIRPM           float64
-	OpenAITPM           float64
-	AvgJobSeconds       float64
-	AvgModelCallsPerJob float64
-	AvgTokensPerJob     float64
-	TargetJobsPerMinute float64
+	ListenAddr              string
+	GatewayToken            string
+	AllowInsecure           bool
+	DataDir                 string
+	WorkerConcurrency       int
+	QueueCapacity           int
+	JobTimeout              time.Duration
+	ShutdownTimeout         time.Duration
+	PromptMaxBytes          int64
+	EventLineMaxBytes       int
+	ResultMaxBytes          int64
+	MaxEventsPerJob         uint64
+	CodexBin                string
+	CodexRunner             string
+	CodexModel              string
+	CodexAuthMode           string
+	CodexHome               string
+	JobTemplateDir          string
+	ResponsesMode           string
+	ResponsesCredentialFile string
+	ResponsesMaxInflight    int
+	ResponsesRequestTimeout time.Duration
+	OpenAIRPM               float64
+	OpenAITPM               float64
+	AvgJobSeconds           float64
+	AvgModelCallsPerJob     float64
+	AvgTokensPerJob         float64
+	TargetJobsPerMinute     float64
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		ListenAddr:          env("LISTEN_ADDR", "127.0.0.1:8080"),
-		GatewayToken:        os.Getenv("GATEWAY_API_TOKEN"),
-		DataDir:             env("DATA_DIR", "./var"),
-		WorkerConcurrency:   4,
-		QueueCapacity:       256,
-		JobTimeout:          30 * time.Minute,
-		ShutdownTimeout:     20 * time.Second,
-		PromptMaxBytes:      262144,
-		EventLineMaxBytes:   1048576,
-		ResultMaxBytes:      4194304,
-		MaxEventsPerJob:     10000,
-		CodexBin:            env("CODEX_BIN", "codex"),
-		CodexRunner:         env("CODEX_RUNNER", "exec"),
-		CodexModel:          os.Getenv("CODEX_MODEL"),
-		CodexAuthMode:       env("CODEX_AUTH_MODE", "subscription"),
-		CodexHome:           os.Getenv("CODEX_HOME"),
-		JobTemplateDir:      os.Getenv("JOB_TEMPLATE_DIR"),
-		AvgJobSeconds:       180,
-		AvgModelCallsPerJob: 6,
-		AvgTokensPerJob:     40000,
+		ListenAddr:              env("LISTEN_ADDR", "127.0.0.1:8080"),
+		GatewayToken:            os.Getenv("GATEWAY_API_TOKEN"),
+		DataDir:                 env("DATA_DIR", "./var"),
+		WorkerConcurrency:       4,
+		QueueCapacity:           256,
+		JobTimeout:              30 * time.Minute,
+		ShutdownTimeout:         20 * time.Second,
+		PromptMaxBytes:          262144,
+		EventLineMaxBytes:       1048576,
+		ResultMaxBytes:          4194304,
+		MaxEventsPerJob:         10000,
+		CodexBin:                env("CODEX_BIN", "codex"),
+		CodexRunner:             env("CODEX_RUNNER", "exec"),
+		CodexModel:              os.Getenv("CODEX_MODEL"),
+		CodexAuthMode:           env("CODEX_AUTH_MODE", "subscription"),
+		CodexHome:               os.Getenv("CODEX_HOME"),
+		JobTemplateDir:          os.Getenv("JOB_TEMPLATE_DIR"),
+		ResponsesMode:           env("RESPONSES_MODE", ResponsesModeDurable),
+		ResponsesMaxInflight:    200,
+		ResponsesRequestTimeout: 15 * time.Minute,
+		AvgJobSeconds:           180,
+		AvgModelCallsPerJob:     6,
+		AvgTokensPerJob:         40000,
 	}
 
 	var err error
@@ -89,6 +101,15 @@ func Load() (Config, error) {
 	}
 	if cfg.MaxEventsPerJob, err = uint64Env("MAX_EVENTS_PER_JOB", cfg.MaxEventsPerJob); err != nil {
 		return Config{}, err
+	}
+	if cfg.ResponsesMode == ResponsesModeHybrid {
+		cfg.ResponsesCredentialFile = os.Getenv("RESPONSES_OPENAI_API_KEY_FILE")
+		if cfg.ResponsesMaxInflight, err = intEnv("RESPONSES_MAX_INFLIGHT", cfg.ResponsesMaxInflight); err != nil {
+			return Config{}, err
+		}
+		if cfg.ResponsesRequestTimeout, err = durationEnv("RESPONSES_REQUEST_TIMEOUT", cfg.ResponsesRequestTimeout); err != nil {
+			return Config{}, err
+		}
 	}
 	if cfg.OpenAIRPM, err = floatEnv("OPENAI_RPM", 0); err != nil {
 		return Config{}, err
@@ -165,6 +186,20 @@ func (c Config) Validate() error {
 	}
 	if c.CodexRunner != "exec" && c.CodexRunner != "app-server" {
 		return errors.New("CODEX_RUNNER must be exec or app-server")
+	}
+	if c.ResponsesMode != ResponsesModeDurable && c.ResponsesMode != ResponsesModeHybrid {
+		return errors.New("RESPONSES_MODE must be durable or hybrid")
+	}
+	if c.ResponsesMode == ResponsesModeHybrid {
+		if c.ResponsesCredentialFile == "" || !filepath.IsAbs(c.ResponsesCredentialFile) {
+			return errors.New("RESPONSES_OPENAI_API_KEY_FILE must be an absolute path in hybrid mode")
+		}
+		if c.ResponsesMaxInflight < 1 || c.ResponsesMaxInflight > 1024 {
+			return errors.New("RESPONSES_MAX_INFLIGHT must be between 1 and 1024")
+		}
+		if c.ResponsesRequestTimeout < time.Second || c.ResponsesRequestTimeout > 30*time.Minute {
+			return errors.New("RESPONSES_REQUEST_TIMEOUT must be between 1s and 30m")
+		}
 	}
 	if c.CodexAuthMode == "api" && os.Getenv("OPENAI_API_KEY") == "" {
 		return errors.New("OPENAI_API_KEY is required when CODEX_AUTH_MODE=api")

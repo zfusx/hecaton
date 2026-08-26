@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +16,7 @@ import (
 	"github.com/zfusx/hecaton/internal/capacity"
 	"github.com/zfusx/hecaton/internal/config"
 	"github.com/zfusx/hecaton/internal/httpapi"
+	"github.com/zfusx/hecaton/internal/responses"
 	"github.com/zfusx/hecaton/internal/runner"
 	"github.com/zfusx/hecaton/internal/service"
 	"github.com/zfusx/hecaton/internal/store"
@@ -28,6 +32,13 @@ func main() {
 	selection, err := postgresstore.ParseRuntimeEnvironment(os.LookupEnv)
 	if err != nil {
 		logger.Fatalf("storage configuration: %v", err)
+	}
+	responsesUpstream, err := buildResponsesUpstream(cfg)
+	if err != nil {
+		logger.Fatalf("Responses configuration: %v", err)
+	}
+	if responsesUpstream != nil {
+		defer responsesUpstream.CloseIdleConnections()
 	}
 	runnerOptions := runner.Options{
 		Bin:            cfg.CodexBin,
@@ -86,8 +97,9 @@ func main() {
 	}
 
 	api := httpapi.New(manager, httpapi.Options{
-		GatewayToken:   cfg.GatewayToken,
-		PromptMaxBytes: cfg.PromptMaxBytes,
+		GatewayToken:      cfg.GatewayToken,
+		PromptMaxBytes:    cfg.PromptMaxBytes,
+		ResponsesUpstream: responsesUpstream,
 		Capacity: capacity.Input{
 			WorkerSlots:         cfg.WorkerConcurrency,
 			AvgJobSeconds:       cfg.AvgJobSeconds,
@@ -106,6 +118,9 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 * 1024,
+		BaseContext: func(net.Listener) context.Context {
+			return root
+		},
 	}
 	serverErr := make(chan error, 1)
 	go func() {
@@ -121,6 +136,7 @@ func main() {
 		}
 		stopSignals()
 	}
+	api.BeginShutdown()
 	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := httpServer.Shutdown(shutdown); err != nil {
@@ -132,4 +148,31 @@ func main() {
 			logger.Printf("PostgreSQL shutdown failed")
 		}
 	}
+}
+
+func buildResponsesUpstream(cfg config.Config) (responses.Upstream, error) {
+	if cfg.ResponsesMode == config.ResponsesModeDurable {
+		return nil, nil
+	}
+	if cfg.ResponsesMode != config.ResponsesModeHybrid {
+		return nil, errors.New("unsupported Responses mode")
+	}
+	if cfg.PromptMaxBytes > math.MaxInt64-8192 {
+		return nil, errors.New("direct Responses request bound is invalid")
+	}
+	credential, err := responses.LoadCredential(cfg.ResponsesCredentialFile)
+	if err != nil {
+		return nil, fmt.Errorf("load direct Responses credential: %w", err)
+	}
+	options := responses.DefaultClientOptions()
+	options.MaxInflight = cfg.ResponsesMaxInflight
+	options.RequestTimeout = cfg.ResponsesRequestTimeout
+	options.MaxRequestBytes = cfg.PromptMaxBytes + 8192
+	options.MaxResponseBytes = cfg.ResultMaxBytes
+	options.MaxEventBytes = int64(cfg.EventLineMaxBytes)
+	client, err := responses.NewClient(credential, options)
+	if err != nil {
+		return nil, fmt.Errorf("construct direct Responses client: %w", err)
+	}
+	return client, nil
 }
