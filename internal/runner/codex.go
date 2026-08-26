@@ -106,10 +106,13 @@ func (c *Codex) Run(
 	if scanErr != nil {
 		return "", scanErr
 	}
+	// A cooperative child may handle SIGTERM and exit successfully. Cancellation
+	// still owns the attempt outcome; never continue to a missing or stale result
+	// file merely because Wait returned nil.
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if waitErr != nil {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
 		return "", fmt.Errorf("Codex exited unsuccessfully: %w", waitErr)
 	}
 	resultFile, err := os.Open(resultPath)
