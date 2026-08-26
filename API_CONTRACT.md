@@ -184,6 +184,35 @@ Responses façade errors use:
 }
 ```
 
+#### Opt-in hybrid execution
+
+`RESPONSES_MODE=durable` remains the default behavior documented above.
+`RESPONSES_MODE=hybrid` is an additive operator opt-in defined completely in
+`RESPONSES_FAST_LANE_CONTRACT.md`.
+
+In hybrid mode, a valid request without `Idempotency-Key` uses the direct
+OpenAI Responses lane. It does not create a Hecaton job or support native job
+status, replay, or cancellation. The upstream response shape, usage, model,
+response ID, errors, and typed streaming events are passed through within
+strict size and header bounds. Hecaton adds
+`X-Hecaton-Execution-Lane: direct`.
+
+A valid request with `Idempotency-Key` continues through Manager and the
+configured QueueStore, preserving the complete durable behavior above, and
+adds `X-Hecaton-Execution-Lane: durable`. Native `POST /v1/jobs` is always
+durable. There is no automatic direct-to-durable or durable-to-direct retry.
+
+The direct lane uses nonblocking admission. When all direct slots are active,
+it immediately returns `429 fast_lane_full` with `Retry-After: 1`; it never
+places the request in the durable queue. Direct client disconnect propagates
+transport cancellation but is not a guarantee that the upstream provider
+stopped generation or billing.
+
+Hybrid mode preserves the same limited request fields. Tools, workspace
+execution, background responses, continuation, custom storage, and all other
+unsupported fields still fail closed before routing. Operators needing Codex,
+durability, or replay use `/v1/jobs`, `Idempotency-Key`, or durable mode.
+
 ### `GET /v1/jobs/{id}`
 
 Returns `200` with the job schema, or `404 job_not_found`.
@@ -253,6 +282,11 @@ formats while adding an opt-in shared backend. A backend failure must fail
 readiness or return the existing bounded internal error; it must not silently
 switch authorities. Any implementation-visible or additive metric change
 requires tests and a matching contract update.
+
+T-034 freezes a future opt-in direct lane as a deliberate exception to the
+Manager/QueueStore lifecycle. That exception exists only in hybrid Responses
+mode and only for answer-only requests without `Idempotency-Key`. Durable mode,
+the jobs API, and the Codex runner contract remain unchanged.
 
 ## Compatibility
 

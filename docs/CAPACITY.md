@@ -58,6 +58,29 @@ requires representative coding work, current project quota evidence, at least
 30 jobs per step, a declared arrival rate and latency SLO, and a 30-minute final
 hold with budget headroom.
 
+## Target 200-user direct Responses envelope
+
+The T-034 fast-lane design separates lightweight answer-only API streams from
+Codex coding jobs. In exact opt-in hybrid mode, eligible `/v1/responses`
+requests use one shared Go HTTP transport and a nonblocking 200-slot admission
+gate. They do not create a workspace, start Codex, enter QueueStore, or hold a
+database transaction. Native jobs and requests requiring durable idempotency
+remain on the existing Codex lane.
+
+This makes 4 vCPU and 8 GB a reasonable local target: the gateway holds
+goroutines, sockets, bounded buffers, and transport state while model
+computation remains upstream. It is not yet a result. T-037 must prove 200
+simultaneous fake-upstream arrivals, and T-038 must measure the gateway inside
+a Docker 4-CPU/8-GB limit with peak RSS below 4 GB. The complete gates are in
+`RESPONSES_FAST_LANE_CONTRACT.md`.
+
+“Without waiting” means no Hecaton application queue: admission either starts
+the upstream request immediately or returns `429 fast_lane_full`. It cannot
+remove network or model latency and cannot override the OpenAI project's RPM,
+TPM, concurrent-request, budget, or availability limits. A fake-upstream pass
+therefore proves the local control plane only; a paid account-quota certificate
+requires separate authorization and budget.
+
 ## Example
 
 Assume 180-second jobs, six model calls/job, 40,000 tokens/job, 12 worker slots,
