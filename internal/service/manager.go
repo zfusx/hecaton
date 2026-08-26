@@ -35,6 +35,8 @@ type Options struct {
 	PromptMaxBytes  int64
 	MaxEventsPerJob uint64
 	JobTemplateDir  string
+	LeaseDuration   time.Duration
+	HeartbeatPeriod time.Duration
 }
 
 type Counters struct {
@@ -49,11 +51,13 @@ type Counters struct {
 }
 
 type Manager struct {
-	store      store.Store
+	queueStore store.QueueStore
+	workspaces WorkspaceProvider
 	runner     Runner
 	opts       Options
-	queue      chan string
-	queueSlots chan struct{}
+	wake       chan struct{}
+	owner      string
+	initErr    error
 
 	startOnce sync.Once
 	stopOnce  sync.Once
@@ -62,11 +66,9 @@ type Manager struct {
 	wg        sync.WaitGroup
 	stopping  atomic.Bool
 
-	idempotencyLocks [256]sync.Mutex
-	terminalLocks    [256]sync.RWMutex
-	runMu            sync.Mutex
-	cancels          map[string]context.CancelFunc
-	cancelRequested  map[string]bool
+	runMu           sync.Mutex
+	cancels         map[string]context.CancelFunc
+	cancelRequested map[string]bool
 
 	subMu sync.Mutex
 	subs  map[string]map[chan domain.Event]struct{}
@@ -79,16 +81,56 @@ type Manager struct {
 	running   atomic.Int64
 }
 
+type WorkspaceProvider interface {
+	AttemptWorkspace(context.Context, string, uint32, uint64) (string, error)
+}
+
 func NewManager(jobStore store.Store, jobRunner Runner, opts Options) *Manager {
+	queueStore, err := store.OpenLocalQueueStore(jobStore, store.LocalQueueOptions{DefaultMaxAttempts: 1})
+	return newManager(queueStore, queueStore, jobRunner, opts, err)
+}
+
+func NewQueueManager(queueStore store.QueueStore, workspaces WorkspaceProvider, jobRunner Runner, opts Options) *Manager {
+	return newManager(queueStore, workspaces, jobRunner, opts, nil)
+}
+
+func newManager(queueStore store.QueueStore, workspaces WorkspaceProvider, jobRunner Runner, opts Options, initErr error) *Manager {
 	if opts.MaxEventsPerJob == 0 {
 		opts.MaxEventsPerJob = 10000
 	}
+	if opts.LeaseDuration == 0 {
+		opts.LeaseDuration = 2 * time.Minute
+	}
+	if opts.HeartbeatPeriod == 0 {
+		opts.HeartbeatPeriod = 30 * time.Second
+	}
+	if queueStore == nil {
+		initErr = errors.Join(initErr, errors.New("manager requires a queue store"))
+	}
+	if workspaces == nil {
+		initErr = errors.Join(initErr, errors.New("manager requires a workspace provider"))
+	}
+	if jobRunner == nil {
+		initErr = errors.Join(initErr, errors.New("manager requires a runner"))
+	}
+	if opts.Workers <= 0 || opts.QueueCapacity <= 0 {
+		initErr = errors.Join(initErr, errors.New("manager requires positive workers and queue capacity"))
+	}
+	if opts.HeartbeatPeriod <= 0 || opts.LeaseDuration < 3*opts.HeartbeatPeriod {
+		initErr = errors.Join(initErr, errors.New("lease duration must be at least three heartbeat periods"))
+	}
+	owner, ownerErr := newID()
+	if ownerErr != nil {
+		initErr = errors.Join(initErr, fmt.Errorf("generate worker owner: %w", ownerErr))
+	}
 	return &Manager{
-		store:           jobStore,
+		queueStore:      queueStore,
+		workspaces:      workspaces,
 		runner:          jobRunner,
 		opts:            opts,
-		queue:           make(chan string, opts.QueueCapacity),
-		queueSlots:      make(chan struct{}, opts.QueueCapacity),
+		wake:            make(chan struct{}, 1),
+		owner:           owner,
+		initErr:         initErr,
 		cancels:         make(map[string]context.CancelFunc),
 		cancelRequested: make(map[string]bool),
 		subs:            make(map[string]map[chan domain.Event]struct{}),
@@ -98,35 +140,30 @@ func NewManager(jobStore store.Store, jobRunner Runner, opts Options) *Manager {
 func (m *Manager) Start(parent context.Context) error {
 	var startErr error
 	m.startOnce.Do(func() {
-		pending := m.store.Nonterminal()
-		if len(pending) > cap(m.queue) {
-			startErr = fmt.Errorf("%d persisted jobs exceed queue capacity %d", len(pending), cap(m.queue))
+		if m.initErr != nil {
+			startErr = m.initErr
 			return
 		}
-		for i := range pending {
-			if pending[i].Status == domain.StatusRunning {
-				updated, err := m.store.Update(pending[i].ID, func(job *domain.Job) error {
-					job.Status = domain.StatusQueued
-					job.StartedAt = nil
-					job.Error = ""
-					return nil
-				})
-				if err != nil {
-					startErr = fmt.Errorf("recover job %s: %w", pending[i].ID, err)
-					return
-				}
-				pending[i] = updated
-			}
+		if parent == nil {
+			startErr = errors.New("manager requires a parent context")
+			return
+		}
+		stats, err := m.queueStore.Stats(parent)
+		if err != nil {
+			startErr = fmt.Errorf("inspect queue: %w", err)
+			return
+		}
+		pending := stats.Waiting + stats.RetryWaiting
+		if pending > m.opts.QueueCapacity {
+			startErr = fmt.Errorf("%d persisted jobs exceed queue capacity %d", pending, m.opts.QueueCapacity)
+			return
 		}
 		m.rootCtx, m.stopRoot = context.WithCancel(parent)
 		for worker := 0; worker < m.opts.Workers; worker++ {
 			m.wg.Add(1)
 			go m.worker()
 		}
-		for _, job := range pending {
-			m.queueSlots <- struct{}{}
-			m.queue <- job.ID
-		}
+		m.notifyWorkers()
 	})
 	return startErr
 }
@@ -146,30 +183,6 @@ func (m *Manager) Submit(request domain.SubmitRequest) (domain.Job, bool, error)
 	if err != nil {
 		return domain.Job{}, false, err
 	}
-	if request.IdempotencyKey != "" {
-		lock := &m.idempotencyLocks[stripe(request.IdempotencyKey)]
-		lock.Lock()
-		defer lock.Unlock()
-	}
-	if existing, found, err := m.store.FindIdempotency(request.IdempotencyKey, requestHash); found || err != nil {
-		return existing, false, err
-	}
-	if m.stopping.Load() {
-		m.rejected.Add(1)
-		return domain.Job{}, false, ErrQueueFull
-	}
-	select {
-	case m.queueSlots <- struct{}{}:
-	default:
-		m.rejected.Add(1)
-		return domain.Job{}, false, ErrQueueFull
-	}
-	reserved := true
-	defer func() {
-		if reserved {
-			<-m.queueSlots
-		}
-	}()
 	if m.stopping.Load() {
 		m.rejected.Add(1)
 		return domain.Job{}, false, ErrQueueFull
@@ -188,72 +201,55 @@ func (m *Manager) Submit(request domain.SubmitRequest) (domain.Job, bool, error)
 		RequestHash:    requestHash,
 		CreatedAt:      time.Now().UTC(),
 	}
-	createdJob, created, err := m.store.Create(job)
+	createdJob, created, err := m.queueStore.Enqueue(m.operationContext(), store.EnqueueRequest{
+		Job: job, MaxAttempts: 1,
+	}, store.Admission{WaitingCapacity: m.opts.QueueCapacity})
 	if err != nil {
+		if errors.Is(err, store.ErrQueueFull) || m.stopping.Load() && errors.Is(err, context.Canceled) {
+			m.rejected.Add(1)
+			return domain.Job{}, false, ErrQueueFull
+		}
 		return domain.Job{}, false, err
 	}
 	if !created {
 		return createdJob, false, nil
 	}
-	m.queue <- createdJob.ID
-	reserved = false
 	m.submitted.Add(1)
+	m.notifyWorkers()
 	return createdJob, true, nil
 }
 
 func (m *Manager) Get(id string) (domain.Job, error) {
-	lock := &m.terminalLocks[stripe(id)]
-	lock.RLock()
-	defer lock.RUnlock()
-	return m.store.Get(id)
+	return m.queueStore.Get(m.operationContext(), id)
 }
 
 func (m *Manager) Cancel(id string) (domain.Job, bool, error) {
-	job, err := m.Get(id)
+	before, err := m.Get(id)
 	if err != nil {
 		return domain.Job{}, false, err
 	}
-	if job.Status.Terminal() {
-		return job, true, nil
+	result, err := m.queueStore.Cancel(m.operationContext(), id)
+	if err != nil {
+		return domain.Job{}, false, err
 	}
-	if job.Status == domain.StatusQueued {
-		lock := &m.terminalLocks[stripe(id)]
-		lock.Lock()
-		now := time.Now().UTC()
-		updated, updateErr := m.store.Update(id, func(current *domain.Job) error {
-			if current.Status != domain.StatusQueued {
-				return nil
-			}
-			current.Status = domain.StatusCanceled
-			current.FinishedAt = &now
-			current.Error = "canceled before execution"
-			return nil
-		})
-		if updateErr != nil {
-			lock.Unlock()
-			return domain.Job{}, false, updateErr
+	if result.Requested {
+		m.runMu.Lock()
+		m.cancelRequested[id] = true
+		if cancel := m.cancels[id]; cancel != nil {
+			cancel()
 		}
-		if updated.Status == domain.StatusCanceled {
-			m.canceled.Add(1)
-			m.publishTerminal(updated)
-			updated, _ = m.store.Get(id)
-			lock.Unlock()
-			return updated, false, nil
-		}
-		lock.Unlock()
+		m.runMu.Unlock()
+		return result.Job, false, nil
 	}
-	m.runMu.Lock()
-	m.cancelRequested[id] = true
-	if cancel := m.cancels[id]; cancel != nil {
-		cancel()
+	if !result.AlreadyTerminal && result.Job.Status == domain.StatusCanceled {
+		m.canceled.Add(1)
+		m.publishSince(id, before.EventCount)
 	}
-	m.runMu.Unlock()
-	updated, getErr := m.store.Get(id)
-	return updated, false, getErr
+	return result.Job, result.AlreadyTerminal, nil
 }
 
 func (m *Manager) EventsAfter(id string, after uint64) ([]domain.Event, error) {
-	return m.store.EventsAfter(id, after)
+	return m.queueStore.EventsAfter(m.operationContext(), id, after)
 }
 
 func (m *Manager) Subscribe(id string) (<-chan domain.Event, func()) {
@@ -275,7 +271,7 @@ func (m *Manager) Subscribe(id string) (<-chan domain.Event, func()) {
 }
 
 func (m *Manager) Ready() error {
-	if err := m.store.Probe(); err != nil {
+	if err := m.queueStore.Probe(m.operationContext()); err != nil {
 		return fmt.Errorf("data store: %w", err)
 	}
 	if err := m.runner.Ready(); err != nil {
@@ -285,6 +281,12 @@ func (m *Manager) Ready() error {
 }
 
 func (m *Manager) Counters() Counters {
+	queueDepth := 0
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	if stats, err := m.queueStore.Stats(ctx); err == nil {
+		queueDepth = stats.Waiting + stats.RetryWaiting
+	}
+	cancel()
 	return Counters{
 		Submitted:   m.submitted.Load(),
 		Succeeded:   m.succeeded.Load(),
@@ -292,56 +294,59 @@ func (m *Manager) Counters() Counters {
 		Canceled:    m.canceled.Load(),
 		Rejected:    m.rejected.Load(),
 		Running:     m.running.Load(),
-		QueueDepth:  len(m.queue),
+		QueueDepth:  queueDepth,
 		WorkerSlots: m.opts.Workers,
 	}
 }
 
 func (m *Manager) worker() {
 	defer m.wg.Done()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
 	for {
-		select {
-		case <-m.rootCtx.Done():
-			return
-		default:
+		if m.claimAndExecute() {
+			continue
 		}
 		select {
 		case <-m.rootCtx.Done():
 			return
-		case id := <-m.queue:
-			<-m.queueSlots
-			m.execute(id)
+		case <-m.wake:
+		case <-ticker.C:
 		}
 	}
 }
 
-func (m *Manager) execute(id string) {
-	job, err := m.store.Get(id)
-	if err != nil || job.Status != domain.StatusQueued {
-		return
+func (m *Manager) claimAndExecute() bool {
+	if m.rootCtx.Err() != nil {
+		return false
 	}
-	now := time.Now().UTC()
-	job, err = m.store.Update(id, func(current *domain.Job) error {
-		if current.Status != domain.StatusQueued {
-			return errors.New("job is no longer queued")
-		}
-		current.Status = domain.StatusRunning
-		current.StartedAt = &now
-		current.FinishedAt = nil
-		current.Error = ""
-		return nil
-	})
-	if err != nil {
-		return
+	_, _ = m.queueStore.RecoverExpired(m.rootCtx, m.opts.Workers)
+	claims, err := m.queueStore.Claim(m.rootCtx, m.owner, 1, m.opts.LeaseDuration)
+	if err != nil || len(claims) == 0 {
+		return false
 	}
+	m.execute(claims[0])
+	return true
+}
+
+func (m *Manager) execute(claim store.Claim) {
+	job := claim.Job
+	id := job.ID
 	m.running.Add(1)
 	defer m.running.Add(-1)
 
 	ctx, cancel := context.WithTimeout(m.rootCtx, m.opts.JobTimeout)
+	guard := &leaseGuard{token: claim.Token}
 	m.runMu.Lock()
 	m.cancels[id] = cancel
-	m.cancelRequested[id] = false
+	requestedBeforeStart := m.cancelRequested[id]
+	if !requestedBeforeStart {
+		m.cancelRequested[id] = false
+	}
 	m.runMu.Unlock()
+	if requestedBeforeStart {
+		cancel()
+	}
 	defer func() {
 		cancel()
 		m.runMu.Lock()
@@ -349,74 +354,102 @@ func (m *Manager) execute(id string) {
 		delete(m.cancelRequested, id)
 		m.runMu.Unlock()
 	}()
+	heartbeatCtx, stopHeartbeat := context.WithCancel(m.rootCtx)
+	heartbeatDone := make(chan error, 1)
+	go func() {
+		heartbeatDone <- m.heartbeat(heartbeatCtx, guard, cancel)
+	}()
 
-	workspace, err := m.store.Workspace(id)
+	workspace, err := m.workspaces.AttemptWorkspace(ctx, id, claim.Attempt, claim.Token.Generation)
 	if err == nil {
 		err = prepareWorkspace(workspace, m.opts.JobTemplateDir)
 	}
 	var result string
 	if err == nil {
 		result, err = m.runner.Run(ctx, job, workspace, func(data json.RawMessage) error {
-			current, getErr := m.store.Get(id)
+			current, getErr := m.queueStore.Get(ctx, id)
 			if getErr != nil {
 				return getErr
 			}
 			if current.EventCount >= m.opts.MaxEventsPerJob {
 				return errors.New("job event limit exceeded")
 			}
-			event := domain.Event{
-				Seq:   current.EventCount + 1,
-				JobID: id,
-				Type:  "codex",
-				At:    time.Now().UTC(),
-				Data:  append(json.RawMessage(nil), data...),
-			}
-			if appendErr := m.store.AppendEvent(event); appendErr != nil {
+			return guard.withToken(func(token store.LeaseToken) error {
+				event, appendErr := m.queueStore.AppendEvent(ctx, token, store.EventInput{Type: "codex", Data: data})
+				if appendErr == nil {
+					m.publish(event)
+				} else if errors.Is(appendErr, store.ErrLeaseLost) || errors.Is(appendErr, store.ErrCancelRequested) || errors.Is(appendErr, store.ErrTerminal) {
+					cancel()
+				}
 				return appendErr
-			}
-			m.publish(event)
-			return nil
+			})
 		})
 	}
-	m.finish(id, result, err, ctx.Err())
+	stopHeartbeat()
+	heartbeatErr := <-heartbeatDone
+	m.finish(claim, guard, result, err, ctx.Err(), heartbeatErr)
 }
 
-func (m *Manager) finish(id, result string, runErr, contextErr error) {
-	if m.stopping.Load() && errors.Is(contextErr, context.Canceled) {
-		_, _ = m.store.Update(id, func(job *domain.Job) error {
-			job.Status = domain.StatusQueued
-			job.StartedAt = nil
-			job.FinishedAt = nil
-			job.Error = ""
+func (m *Manager) heartbeat(ctx context.Context, guard *leaseGuard, cancelRun context.CancelFunc) error {
+	ticker := time.NewTicker(m.opts.HeartbeatPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
-		})
+		case <-ticker.C:
+			err := guard.withToken(func(token store.LeaseToken) error {
+				renewed, renewErr := m.queueStore.Heartbeat(ctx, token, m.opts.LeaseDuration)
+				if renewErr == nil {
+					guard.token = renewed
+				}
+				return renewErr
+			})
+			if err != nil {
+				cancelRun()
+				return err
+			}
+		}
+	}
+}
+
+func (m *Manager) finish(claim store.Claim, guard *leaseGuard, result string, runErr, contextErr, heartbeatErr error) {
+	if m.stopping.Load() && errors.Is(contextErr, context.Canceled) {
+		return
+	}
+	if errors.Is(heartbeatErr, store.ErrLeaseLost) || errors.Is(heartbeatErr, store.ErrTerminal) {
 		return
 	}
 	m.runMu.Lock()
-	requested := m.cancelRequested[id]
+	requested := m.cancelRequested[claim.Job.ID] || errors.Is(heartbeatErr, store.ErrCancelRequested)
 	m.runMu.Unlock()
-	lock := &m.terminalLocks[stripe(id)]
-	lock.Lock()
-	defer lock.Unlock()
-	now := time.Now().UTC()
-	updated, err := m.store.Update(id, func(job *domain.Job) error {
-		job.FinishedAt = &now
+	ctx := m.operationContext()
+	before, _ := m.queueStore.Get(ctx, claim.Job.ID)
+	var updated domain.Job
+	err := guard.withToken(func(token store.LeaseToken) error {
+		var finishErr error
 		switch {
 		case requested || errors.Is(contextErr, context.Canceled):
-			job.Status = domain.StatusCanceled
-			job.Error = "canceled"
+			var failed store.FailResult
+			failed, finishErr = m.queueStore.Fail(ctx, token, store.Failure{Class: store.FailureCanceled, Code: "canceled", Message: "canceled"})
+			updated = failed.Job
 		case errors.Is(contextErr, context.DeadlineExceeded):
-			job.Status = domain.StatusFailed
-			job.Error = "job timed out"
+			var failed store.FailResult
+			failed, finishErr = m.queueStore.Fail(ctx, token, store.Failure{Class: store.FailurePermanent, Code: "timeout", Message: "job timed out"})
+			updated = failed.Job
 		case runErr != nil:
-			job.Status = domain.StatusFailed
-			job.Error = boundedError(runErr)
+			var failed store.FailResult
+			failed, finishErr = m.queueStore.Fail(ctx, token, store.Failure{Class: store.FailurePermanent, Code: "runner", Message: boundedError(runErr)})
+			updated = failed.Job
 		default:
-			job.Status = domain.StatusSucceeded
-			job.Result = result
-			job.Error = ""
+			updated, finishErr = m.queueStore.Complete(ctx, token, store.Completion{Result: result})
+			if errors.Is(finishErr, store.ErrCancelRequested) {
+				var failed store.FailResult
+				failed, finishErr = m.queueStore.Fail(ctx, token, store.Failure{Class: store.FailureCanceled, Code: "canceled", Message: "canceled"})
+				updated = failed.Job
+			}
 		}
-		return nil
+		return finishErr
 	})
 	if err != nil {
 		return
@@ -429,7 +462,7 @@ func (m *Manager) finish(id, result string, runErr, contextErr error) {
 	case domain.StatusCanceled:
 		m.canceled.Add(1)
 	}
-	m.publishTerminal(updated)
+	m.publishSince(updated.ID, before.EventCount)
 }
 
 func (m *Manager) publish(event domain.Event) {
@@ -444,14 +477,39 @@ func (m *Manager) publish(event domain.Event) {
 	}
 }
 
-func (m *Manager) publishTerminal(job domain.Job) {
-	data, _ := json.Marshal(map[string]string{"status": string(job.Status)})
-	event := domain.Event{
-		Seq: job.EventCount + 1, JobID: job.ID, Type: "terminal", At: time.Now().UTC(), Data: data,
+func (m *Manager) publishSince(id string, after uint64) {
+	events, err := m.queueStore.EventsAfter(m.operationContext(), id, after)
+	if err != nil {
+		return
 	}
-	if err := m.store.AppendEvent(event); err == nil {
+	for _, event := range events {
 		m.publish(event)
 	}
+}
+
+func (m *Manager) notifyWorkers() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Manager) operationContext() context.Context {
+	if m.rootCtx != nil {
+		return m.rootCtx
+	}
+	return context.Background()
+}
+
+type leaseGuard struct {
+	mu    sync.Mutex
+	token store.LeaseToken
+}
+
+func (g *leaseGuard) withToken(operation func(store.LeaseToken) error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return operation(g.token)
 }
 
 func (m *Manager) validate(request domain.SubmitRequest) (domain.SubmitRequest, string, error) {
@@ -523,12 +581,4 @@ func boundedError(err error) string {
 		message = message[:1024]
 	}
 	return message
-}
-
-func stripe(value string) uint8 {
-	var result uint8
-	for index := 0; index < len(value); index++ {
-		result = result*33 ^ value[index]
-	}
-	return result
 }

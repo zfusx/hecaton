@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,25 @@ func (r *blockingRunner) Run(ctx context.Context, job domain.Job, _ string, _ fu
 }
 
 func (*blockingRunner) Ready() error { return nil }
+
+type quietRunner struct {
+	duration  time.Duration
+	workspace chan string
+}
+
+func (r *quietRunner) Run(ctx context.Context, _ domain.Job, workspace string, _ func(json.RawMessage) error) (string, error) {
+	r.workspace <- workspace
+	timer := time.NewTimer(r.duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-timer.C:
+		return "quiet-finished", nil
+	}
+}
+
+func (*quietRunner) Ready() error { return nil }
 
 func TestManagerLifecycleAndIdempotency(t *testing.T) {
 	jobStore, err := store.Open(t.TempDir())
@@ -269,6 +289,43 @@ func TestManagerRecoversRunningJob(t *testing.T) {
 	}
 	t.Cleanup(manager.Stop)
 	waitForStatus(t, manager, job.ID, domain.StatusSucceeded)
+}
+
+func TestManagerRenewsQuietLeaseAndScopesAttemptWorkspace(t *testing.T) {
+	jobStore, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &quietRunner{duration: 750 * time.Millisecond, workspace: make(chan string, 1)}
+	manager := NewManager(jobStore, runner, Options{
+		Workers:         1,
+		QueueCapacity:   2,
+		JobTimeout:      2 * time.Second,
+		PromptMaxBytes:  1024,
+		LeaseDuration:   500 * time.Millisecond,
+		HeartbeatPeriod: 100 * time.Millisecond,
+	})
+	if err := manager.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.Stop)
+	job, created, err := manager.Submit(domain.SubmitRequest{Prompt: "quiet lease"})
+	if err != nil || !created {
+		t.Fatalf("Submit() = created %v, err %v", created, err)
+	}
+	select {
+	case workspace := <-runner.workspace:
+		wantSuffix := filepath.Join(job.ID, "attempt-1-generation-1", "worktree")
+		if !strings.HasSuffix(workspace, wantSuffix) {
+			t.Fatalf("workspace = %q, want suffix %q", workspace, wantSuffix)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("quiet runner did not start")
+	}
+	finished := waitForStatus(t, manager, job.ID, domain.StatusSucceeded)
+	if finished.Result != "quiet-finished" || finished.EventCount != 1 {
+		t.Fatalf("finished job = %#v", finished)
+	}
 }
 
 func TestPrepareWorkspaceRejectsSymlink(t *testing.T) {

@@ -25,6 +25,7 @@ type Config struct {
 	ResultMaxBytes      int64
 	MaxEventsPerJob     uint64
 	CodexBin            string
+	CodexRunner         string
 	CodexModel          string
 	CodexAuthMode       string
 	CodexHome           string
@@ -51,6 +52,7 @@ func Load() (Config, error) {
 		ResultMaxBytes:      4194304,
 		MaxEventsPerJob:     10000,
 		CodexBin:            env("CODEX_BIN", "codex"),
+		CodexRunner:         env("CODEX_RUNNER", "exec"),
 		CodexModel:          os.Getenv("CODEX_MODEL"),
 		CodexAuthMode:       env("CODEX_AUTH_MODE", "subscription"),
 		CodexHome:           os.Getenv("CODEX_HOME"),
@@ -160,6 +162,9 @@ func (c Config) Validate() error {
 	}
 	if c.CodexAuthMode != "api" && c.CodexAuthMode != "subscription" {
 		return errors.New("CODEX_AUTH_MODE must be api or subscription")
+	}
+	if c.CodexRunner != "exec" && c.CodexRunner != "app-server" {
+		return errors.New("CODEX_RUNNER must be exec or app-server")
 	}
 	if c.CodexAuthMode == "api" && os.Getenv("OPENAI_API_KEY") == "" {
 		return errors.New("OPENAI_API_KEY is required when CODEX_AUTH_MODE=api")

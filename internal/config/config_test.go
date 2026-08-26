@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ func validConfig() Config {
 		EventLineMaxBytes:   4096,
 		ResultMaxBytes:      1,
 		MaxEventsPerJob:     1,
+		CodexRunner:         "exec",
 		CodexAuthMode:       "subscription",
 		AvgJobSeconds:       1,
 		AvgModelCallsPerJob: 1,
@@ -47,6 +49,37 @@ func TestValidateAPIAuthRequiresAPIKey(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-only")
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() with API key error = %v", err)
+	}
+}
+
+func TestValidateRunnerSelection(t *testing.T) {
+	cfg := validConfig()
+	for _, selected := range []string{"exec", "app-server"} {
+		cfg.CodexRunner = selected
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() with CODEX_RUNNER=%s error = %v", selected, err)
+		}
+	}
+	cfg.CodexRunner = "automatic"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "CODEX_RUNNER") {
+		t.Fatalf("Validate() error = %v", err)
+	}
+}
+
+func TestRunnerDefaultsToExec(t *testing.T) {
+	previous, existed := os.LookupEnv("CODEX_RUNNER")
+	if err := os.Unsetenv("CODEX_RUNNER"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if existed {
+			_ = os.Setenv("CODEX_RUNNER", previous)
+		} else {
+			_ = os.Unsetenv("CODEX_RUNNER")
+		}
+	})
+	if got := env("CODEX_RUNNER", "exec"); got != "exec" {
+		t.Fatalf("default CODEX_RUNNER = %q, want exec", got)
 	}
 }
 

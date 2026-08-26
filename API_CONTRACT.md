@@ -28,6 +28,10 @@ Errors use:
 Unknown JSON fields are rejected. Request bodies are bounded. Timestamps are
 UTC RFC 3339 with nanoseconds.
 
+`POST /v1/responses` is the one exception to the legacy error envelope: it
+uses the nested OpenAI-style error object documented with that endpoint. The
+existing `/v1/jobs` routes and their error bodies do not change.
+
 ## Job schema
 
 ```json
@@ -75,6 +79,110 @@ Enqueue one Codex job. Returns `202 Accepted` and the job schema.
 - A repeated key and identical request returns the original job with `200`.
 - A repeated key and different request returns `409 idempotency_conflict`.
 - A full queue returns `429 queue_full` with `Retry-After: 1`.
+
+### `POST /v1/responses`
+
+Create one text-only response through the same durable job lifecycle as
+`POST /v1/jobs`. This is a deliberately limited OpenAI-compatible façade, not
+a claim of complete Responses API compatibility.
+
+```json
+{
+  "model": "gpt-5.6-luna",
+  "input": "Inspect the repository and summarize the failing tests.",
+  "stream": false
+}
+```
+
+- `model` is required and must satisfy the existing job model validation.
+- `input` is required and must be a nonblank JSON string within
+  `PROMPT_MAX_BYTES`. Message arrays, content arrays, images, files, and audio
+  are not accepted.
+- `stream` is an optional JSON boolean and defaults to `false`.
+- `Idempotency-Key` is accepted as a header and has the same replay/conflict
+  semantics as `POST /v1/jobs`.
+- No request bypasses `Manager` or the configured `QueueStore`. The façade uses
+  the fixed `workspace-write` sandbox and persists the same job, events, and
+  terminal projection as the native API.
+- All other request fields are rejected with `400 unsupported_parameter` and
+  name the field in `error.param`. In particular, `instructions`, `tools`,
+  `tool_choice`, `background`, `conversation`, `previous_response_id`,
+  `include`, `metadata`, `reasoning`, `text`, `temperature`, `top_p`,
+  `max_output_tokens`, `store`, `user`, and cache controls are unsupported.
+- A full queue returns `429 queue_full` with `Retry-After: 1`. Authentication,
+  validation, conflict, capacity, and internal failures use the OpenAI-style
+  error body below; native endpoint errors remain unchanged.
+
+The non-streaming form waits for the durable job to become terminal and
+returns `200` with an OpenAI-shaped response. `id` is `resp_` plus the Hecaton
+job ID, output message IDs use `msg_` plus that job ID, `created_at` and
+`completed_at` are Unix seconds, and the model is the requested model. A
+successful response has one assistant `message` with one `output_text` part.
+Usage is `null` because the gateway does not yet persist authoritative token
+usage. Failed and canceled jobs return terminal response objects with status
+`failed` or `cancelled`; they are not rewritten as successful output.
+
+```json
+{
+  "id": "resp_0123456789abcdef0123456789abcdef",
+  "object": "response",
+  "created_at": 1787673600,
+  "completed_at": 1787673601,
+  "status": "completed",
+  "error": null,
+  "incomplete_details": null,
+  "instructions": null,
+  "max_output_tokens": null,
+  "model": "gpt-5.6-luna",
+  "output": [{
+    "id": "msg_0123456789abcdef0123456789abcdef",
+    "type": "message",
+    "status": "completed",
+    "role": "assistant",
+    "content": [{"type":"output_text","text":"Done.","annotations":[]}]
+  }],
+  "parallel_tool_calls": false,
+  "previous_response_id": null,
+  "reasoning": {"effort":null,"summary":null},
+  "store": true,
+  "temperature": 1,
+  "text": {"format":{"type":"text"}},
+  "tool_choice": "none",
+  "tools": [],
+  "top_p": 1,
+  "truncation": "disabled",
+  "usage": null,
+  "user": null,
+  "metadata": {}
+}
+```
+
+With `stream:true`, the response is `text/event-stream`. Events use the
+official typed `event:` names and carry a JSON `type` plus a monotonically
+increasing `sequence_number`. A successful stream emits
+`response.created`, an observed `response.in_progress` when applicable, then
+`response.output_item.added`, `response.content_part.added`, exactly one
+`response.output_text.delta` containing the persisted final result,
+`response.output_text.done`, `response.content_part.done`,
+`response.output_item.done`, and `response.completed`. The façade never
+converts Codex progress JSONL into invented model-token deltas. Terminal
+failure and cancellation emit `response.failed` with the truthful terminal
+response object and no output events. Streams are not resumable through this
+façade; durable replay remains available from `/v1/jobs/{id}/events` using the
+job ID embedded in the response ID.
+
+Responses façade errors use:
+
+```json
+{
+  "error": {
+    "message": "Unsupported parameter: 'tools'.",
+    "type": "invalid_request_error",
+    "param": "tools",
+    "code": "unsupported_parameter"
+  }
+}
+```
 
 ### `GET /v1/jobs/{id}`
 
@@ -133,11 +241,18 @@ JSON and `200` or `503`.
 
 ## Internal shared-queue boundary
 
-`QUEUE_CONTRACT.md` defines proposed multi-replica lease, heartbeat, fencing,
-retry, cancellation, and dead-letter behavior. T-010 is design-only and does
-not add routes, fields, statuses, or error codes to this public v1 contract.
-Any implementation-visible change requires additive API tests and a matching
-contract update.
+`QUEUE_CONTRACT.md` defines the accepted multi-replica lease, heartbeat,
+fencing, retry, cancellation, and dead-letter behavior, with PostgreSQL as the
+first shared backend. T-029 freezes only the internal architecture: it does not
+add routes, fields, statuses, or error codes to this public v1 contract.
+
+T-030 moved Manager behind the lease-aware boundary without changing any route,
+status, error code, JSON field, or SSE envelope. Attempt, lease, generation,
+retry, and dead-letter fields remain internal. T-031 must preserve those wire
+formats while adding an opt-in shared backend. A backend failure must fail
+readiness or return the existing bounded internal error; it must not silently
+switch authorities. Any implementation-visible or additive metric change
+requires tests and a matching contract update.
 
 ## Compatibility
 

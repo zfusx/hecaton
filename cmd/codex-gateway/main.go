@@ -16,6 +16,7 @@ import (
 	"github.com/zfusx/hecaton/internal/runner"
 	"github.com/zfusx/hecaton/internal/service"
 	"github.com/zfusx/hecaton/internal/store"
+	postgresstore "github.com/zfusx/hecaton/internal/store/postgres"
 )
 
 func main() {
@@ -24,29 +25,63 @@ func main() {
 	if err != nil {
 		logger.Fatalf("configuration: %v", err)
 	}
-	jobStore, err := store.Open(cfg.DataDir)
+	selection, err := postgresstore.ParseRuntimeEnvironment(os.LookupEnv)
 	if err != nil {
-		logger.Fatalf("data store: %v", err)
+		logger.Fatalf("storage configuration: %v", err)
 	}
-	jobRunner := runner.New(runner.Options{
+	runnerOptions := runner.Options{
 		Bin:            cfg.CodexBin,
 		CodexHome:      cfg.CodexHome,
 		DefaultModel:   cfg.CodexModel,
 		AuthMode:       cfg.CodexAuthMode,
 		LineMaxBytes:   cfg.EventLineMaxBytes,
 		ResultMaxBytes: cfg.ResultMaxBytes,
-	})
-	manager := service.NewManager(jobStore, jobRunner, service.Options{
+	}
+	var jobRunner service.Runner
+	switch cfg.CodexRunner {
+	case "exec":
+		jobRunner = runner.New(runnerOptions)
+	case "app-server":
+		jobRunner = runner.NewAppServer(runnerOptions)
+	default:
+		logger.Fatalf("unsupported Codex runner")
+	}
+	managerOptions := service.Options{
 		Workers:         cfg.WorkerConcurrency,
 		QueueCapacity:   cfg.QueueCapacity,
 		JobTimeout:      cfg.JobTimeout,
 		PromptMaxBytes:  cfg.PromptMaxBytes,
 		MaxEventsPerJob: cfg.MaxEventsPerJob,
 		JobTemplateDir:  cfg.JobTemplateDir,
-	})
+	}
 	root, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	var manager *service.Manager
+	var databaseRuntime *postgresstore.Runtime
+	switch selection.Backend {
+	case postgresstore.BackendFile:
+		jobStore, openErr := store.Open(cfg.DataDir)
+		if openErr != nil {
+			logger.Fatalf("data store: %v", openErr)
+		}
+		manager = service.NewManager(jobStore, jobRunner, managerOptions)
+	case postgresstore.BackendPostgres:
+		workspaces, workspaceErr := service.NewAttemptWorkspaceRoot(cfg.DataDir)
+		if workspaceErr != nil {
+			logger.Fatalf("workspace configuration: %v", workspaceErr)
+		}
+		databaseRuntime, err = postgresstore.OpenRuntime(root, selection.Postgres)
+		if err != nil {
+			logger.Fatalf("PostgreSQL storage: %v", err)
+		}
+		manager = service.NewQueueManager(databaseRuntime.Store(), workspaces, jobRunner, managerOptions)
+	default:
+		logger.Fatalf("unsupported storage backend")
+	}
 	if err := manager.Start(root); err != nil {
+		if databaseRuntime != nil {
+			_ = databaseRuntime.Close()
+		}
 		logger.Fatalf("start workers: %v", err)
 	}
 
@@ -74,7 +109,7 @@ func main() {
 	}
 	serverErr := make(chan error, 1)
 	go func() {
-		logger.Printf("listening on %s with %d workers", cfg.ListenAddr, cfg.WorkerConcurrency)
+		logger.Printf("listening on %s with %d workers and %s runner", cfg.ListenAddr, cfg.WorkerConcurrency, cfg.CodexRunner)
 		serverErr <- httpServer.ListenAndServe()
 	}()
 
@@ -92,4 +127,9 @@ func main() {
 		logger.Printf("HTTP shutdown: %v", err)
 	}
 	manager.Stop()
+	if databaseRuntime != nil {
+		if err := databaseRuntime.Close(); err != nil {
+			logger.Printf("PostgreSQL shutdown failed")
+		}
+	}
 }

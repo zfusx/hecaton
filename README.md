@@ -4,6 +4,9 @@
 
 # Hecaton
 
+[![CI](https://github.com/zfusx/hecaton/actions/workflows/ci.yml/badge.svg)](https://github.com/zfusx/hecaton/actions/workflows/ci.yml)
+[![Secret scanning](https://github.com/zfusx/hecaton/actions/workflows/security.yml/badge.svg)](https://github.com/zfusx/hecaton/actions/workflows/security.yml)
+
 > A hundred hands for concurrent Codex execution.
 
 Hecaton is a durable, bounded Go control plane for the OpenAI Codex CLI. It
@@ -16,6 +19,12 @@ giants of Greek mythology.
 
 Hecaton does **not** fork or reimplement Codex. Codex remains the execution
 engine; Hecaton provides the service layer around it.
+
+`codex exec` remains the stable default runner. An opt-in, process-isolated
+App Server stdio adapter is experimental; it creates one ephemeral thread per
+job and never exposes App Server as a network service. See
+[`RUNNER_CONTRACT.md`](RUNNER_CONTRACT.md) for the capability and safety
+boundary.
 
 ## Why Hecaton?
 
@@ -56,15 +65,17 @@ client --> HTTP API --> admission | durable job + events |
                          OpenAI
 ```
 
-The current implementation is deliberately single-node. One process owns the
-file store, bounded queue, and worker pool. [`QUEUE_CONTRACT.md`](QUEUE_CONTRACT.md)
-defines the lease, heartbeat, fencing, retry, and dead-letter semantics needed
-for a future shared queue, but those distributed guarantees are not implemented
-yet.
+FileStore remains the dependency-free single-node default. An opt-in PostgreSQL
+backend implements shared generation-fenced leases for multiple API and worker
+replicas. [`QUEUE_CONTRACT.md`](QUEUE_CONTRACT.md) defines those lease,
+heartbeat, fencing, retry, and dead-letter semantics. The disposable
+multi-replica proof passes; production HA still requires database failover,
+partition, restart, and soak certification.
 
 ## Features
 
 - Bearer-authenticated REST API with constant-time token comparison
+- Limited OpenAI-compatible text `POST /v1/responses`, including typed SSE
 - Bounded admission queue with explicit HTTP `429` backpressure
 - Configurable Go worker pool launching independent Codex processes
 - File-backed job snapshots and append-only ordered event logs
@@ -80,9 +91,9 @@ yet.
 
 ## Status and measured results
 
-Hecaton is an **experimental, production-shaped single-node service**. Its
-correctness and restart behavior have strong automated coverage, but it is not
-yet a distributed queue or a multi-tenant security boundary.
+Hecaton is an **experimental, production-shaped execution service**. Its local
+durability and PostgreSQL lease paths have strong automated coverage, but it is
+not yet certified for production HA or as a multi-tenant security boundary.
 
 | Test | Result |
 | --- | --- |
@@ -104,7 +115,7 @@ and claim boundaries.
 
 ## Requirements
 
-- Go 1.24 or newer
+- Go 1.25 or newer
 - A compatible `codex` CLI available on `PATH`
 - Either:
   - a dedicated authenticated Codex home; or
@@ -134,6 +145,14 @@ The default listener is `127.0.0.1:8080`, with four workers and 256 queue
 slots. Production credentials should be injected by a secret manager or
 systemd credentials rather than exported from an interactive shell.
 
+FileStore remains the zero-configuration default. An opt-in PostgreSQL backend
+now provides shared generation-fenced leases for multiple gateway replicas; it
+requires the reviewed operator migration, an absolute secret-projected DSN file,
+and an explicit connection budget. Hecaton never migrates, dual-writes, or
+falls back automatically. The disposable two-replica proof is complete, but a
+production HA claim still requires database failover, partition, restart, and
+prolonged-soak certification.
+
 Submit a job:
 
 ```bash
@@ -159,6 +178,21 @@ curl --fail-with-body \
 curl --no-buffer --fail-with-body \
   --header "Authorization: Bearer ${GATEWAY_API_TOKEN}" \
   http://127.0.0.1:8080/v1/jobs/JOB_ID/events
+```
+
+OpenAI SDKs can use the limited text-only Responses façade by setting their
+base URL to Hecaton's `/v1` path. The façade accepts only `model`, string
+`input`, and optional `stream`; unsupported Responses fields fail explicitly.
+
+```bash
+curl --fail-with-body \
+  --request POST http://127.0.0.1:8080/v1/responses \
+  --header "Authorization: Bearer ${GATEWAY_API_TOKEN}" \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "model": "gpt-5.6-luna",
+    "input": "Inspect the repository and summarize its test failures."
+  }'
 ```
 
 The full request, response, error, and SSE contract is documented in
@@ -193,6 +227,7 @@ variables directly and does not load `.env` files itself.
 | `JOB_TIMEOUT` | `30m` | Per-job execution deadline |
 | `DATA_DIR` | `./var` | Durable job and event storage |
 | `CODEX_BIN` | `codex` | Codex executable path |
+| `CODEX_RUNNER` | `exec` | `exec` or experimental `app-server` |
 | `CODEX_MODEL` | Codex default | Optional service-wide model override |
 | `CODEX_AUTH_MODE` | `subscription` | `subscription` or `api` |
 | `CODEX_HOME` | `~/.codex` | Dedicated Codex state directory |
@@ -206,6 +241,7 @@ Additional size, quota, and capacity controls are listed in
 | Method | Route | Purpose |
 | --- | --- | --- |
 | `POST` | `/v1/jobs` | Admit a job |
+| `POST` | `/v1/responses` | Create a limited text response through the job queue |
 | `GET` | `/v1/jobs/{id}` | Read job state and result |
 | `DELETE` | `/v1/jobs/{id}` | Cancel a queued or running job |
 | `GET` | `/v1/jobs/{id}/events` | Replay and stream ordered SSE events |
@@ -246,10 +282,11 @@ before offering an untrusted public execution service.
 
 ## Current limitations
 
-- Single process and single-node file store
-- No lease-based multi-replica workers yet
-- No built-in retry policy or dead-letter queue
+- FileStore is single-node; PostgreSQL production HA is not yet certified
+- No configurable application retry policy or operator dead-letter API
 - No application-level result cache or in-flight request coalescing
+- The Responses façade is text-only and does not expose tools or multimodal IO
+- The App Server runner is experimental and limited to one ephemeral text turn
 - No per-tenant quotas, billing, or fairness scheduler
 - No container or microVM isolation
 - Create-journal compaction is still required for long-running production use
@@ -257,19 +294,28 @@ before offering an untrusted public execution service.
 ## Development
 
 ```bash
-go fmt ./...
+go mod verify
+unformatted="$(git ls-files -z -- '*.go' | xargs -0 gofmt -l)"
+test -z "${unformatted}"
 go vet ./...
 go test -race -count=1 ./...
 go build -trimpath ./cmd/codex-gateway
 go build -trimpath ./cmd/reliability-harness
 ```
 
-The integration suite uses fake runners and does not call a live model.
+The integration suite uses fake runners and does not call a live model. The
+default CI workflow runs the commands above on pull requests and `main`, with
+automatic Go toolchain switching and live/PostgreSQL credential inputs
+disabled. A separate weekly and change-triggered security workflow checks the
+repository with Gitleaks and its full history with TruffleHog. Actions and
+official scanner images are immutable-pinned; checkout credentials are not
+persisted, and workflow permissions are read-only.
 
 ## Documentation
 
 - [`API_CONTRACT.md`](API_CONTRACT.md) — REST and SSE behavior
-- [`QUEUE_CONTRACT.md`](QUEUE_CONTRACT.md) — proposed distributed queue contract
+- [`QUEUE_CONTRACT.md`](QUEUE_CONTRACT.md) — accepted distributed queue contract
+- [`RUNNER_CONTRACT.md`](RUNNER_CONTRACT.md) — runner capabilities and isolation
 - [`docs/BENCHMARK.md`](docs/BENCHMARK.md) — fake-runner benchmark methodology
 - [`docs/CAPACITY.md`](docs/CAPACITY.md) — concurrency and quota planning
 

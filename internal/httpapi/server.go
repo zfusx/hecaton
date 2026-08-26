@@ -40,6 +40,7 @@ func New(manager *service.Manager, opts Options) *Server {
 	mux.HandleFunc("GET /healthz", server.health)
 	mux.HandleFunc("GET /readyz", server.ready)
 	mux.Handle("POST /v1/jobs", server.authorize(http.HandlerFunc(server.submit)))
+	mux.Handle("POST /v1/responses", server.authorizeResponses(http.HandlerFunc(server.createResponse)))
 	mux.Handle("GET /v1/jobs/{id}", server.authorize(http.HandlerFunc(server.getJob)))
 	mux.Handle("DELETE /v1/jobs/{id}", server.authorize(http.HandlerFunc(server.cancelJob)))
 	mux.Handle("GET /v1/jobs/{id}/events", server.authorize(http.HandlerFunc(server.events)))

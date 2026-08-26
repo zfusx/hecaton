@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-quality:
+    name: Go quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
+      GOTOOLCHAIN: local
+      HECATON_POSTGRES_TEST_DSN_FILE: ""
+      OPENAI_API_KEY: ""
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Go from go.mod
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          cache: true
+          cache-dependency-path: go.sum
+          check-latest: false
+          go-version-file: go.mod
+
+      - name: Verify module graph
+        run: go mod verify
+
+      - name: Check Go formatting
+        shell: bash
+        run: |
+          unformatted="$(git ls-files -z -- '*.go' | xargs -0 -r gofmt -l)"
+          if [[ -n "${unformatted}" ]]; then
+            printf 'The following Go files require gofmt:\n%s\n' "${unformatted}"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run race tests with fake Codex only
+        run: go test -race -count=1 ./...
+
+      - name: Build commands
+        shell: bash
+        run: |
+          build_dir="${RUNNER_TEMP}/hecaton-build"
+          mkdir -p "${build_dir}"
+          go build -trimpath -o "${build_dir}/codex-gateway" ./cmd/codex-gateway
+          go build -trimpath -o "${build_dir}/reliability-harness" ./cmd/reliability-harness
