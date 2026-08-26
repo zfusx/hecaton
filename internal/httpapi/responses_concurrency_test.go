@@ -26,10 +26,18 @@ import (
 )
 
 func TestResponsesHybridPublicHandlerAdmitsTwoHundredMixedClientsWithoutQueueing(t *testing.T) {
-	const (
-		clients       = 200
-		streamClients = clients / 2
-	)
+	runResponsesHybridPublicHandlerCertificate(t, 200)
+}
+
+func TestResponsesHybridPublicHandlerAdmitsOneHundredMixedClientsWithoutQueueing(t *testing.T) {
+	runResponsesHybridPublicHandlerCertificate(t, 100)
+}
+
+func runResponsesHybridPublicHandlerCertificate(t *testing.T, clients int) {
+	if clients < 2 || clients%2 != 0 {
+		t.Fatalf("certificate clients = %d, want a positive even value", clients)
+	}
+	streamClients := clients / 2
 
 	upstream := newPublicHoldingUpstream(clients)
 	manager, api, runner, dataDir := newResponsesCertificateAPI(t, upstream)
@@ -152,7 +160,7 @@ func TestResponsesHybridPublicHandlerAdmitsTwoHundredMixedClientsWithoutQueueing
 	if overloadLatency > 250*time.Millisecond {
 		t.Fatalf("request 201 overload response took %s, want <= 250ms", overloadLatency)
 	}
-	if calls := upstream.calls.Load(); calls != clients {
+	if calls := upstream.calls.Load(); calls != int64(clients) {
 		t.Fatalf("holding upstream accepted %d calls before release, want %d", calls, clients)
 	}
 	peak, err := samplePublicResources()
@@ -213,8 +221,8 @@ func TestResponsesHybridPublicHandlerAdmitsTwoHundredMixedClientsWithoutQueueing
 	}
 
 	if jsonResults != clients-streamClients || streamResults != streamClients ||
-		upstream.jsonCalls.Load() != clients-streamClients || upstream.streamCalls.Load() != streamClients ||
-		upstream.calls.Load() != clients {
+		upstream.jsonCalls.Load() != int64(clients-streamClients) || upstream.streamCalls.Load() != int64(streamClients) ||
+		upstream.calls.Load() != int64(clients) {
 		t.Fatalf("results JSON/SSE = %d/%d, upstream JSON/SSE/total = %d/%d/%d",
 			jsonResults, streamResults, upstream.jsonCalls.Load(), upstream.streamCalls.Load(), upstream.calls.Load())
 	}
